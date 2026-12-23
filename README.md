@@ -1,394 +1,259 @@
 # rail0
 
-Python SDK for the [RAIL0](https://github.com/commercelayer/rail0) stablecoin payment API.
+Python SDK for the [RAIL0](https://github.com/commercelayer/rail0) stablecoin payment gateway: a typed client for its REST API, plus the client-side signing of authorizations (EIP-3009) and transactions (EIP-1559). It follows the [TypeScript SDK](https://github.com/commercelayer/rail0-ts), with Python names.
 
-RAIL0 is an immutable smart contract that brings the authorize → capture → refund lifecycle of card networks to stablecoin payments — no intermediaries, no protocol fees, no permission required. This SDK wraps the REST API that sits in front of the contract, giving you fully-typed access to every operation from any Python environment.
-
-## Requirements
-
-- Python ≥ 3.11
+Requires Python 3.11 or later. The client is synchronous.
 
 ## Installation
 
-```bash
-pip install rail0
-```
-
-For off-chain EIP-3009 signing support:
+The package is not on PyPI yet:
 
 ```bash
-pip install rail0[signing]
+pip install git+https://github.com/DrPierlu/rail0-py
 ```
 
 ## Quick start
 
+Every `/payments` route needs a session, and each party acts from its own: the **buyer** creates and signs the payment, the **merchant** authorizes and captures it. So a flow has two clients.
+
 ```python
-from rail0 import Rail0Client
+from rail0 import Rail0Client, address_from_private_key, sign_payment, sign_transaction
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+buyer = Rail0Client("https://api.rail0.xyz")
+merchant = Rail0Client("https://api.rail0.xyz")
+buyer.auth.login(BUYER_KEY, "api.rail0.xyz")
+merchant.auth.login(MERCHANT_KEY, "api.rail0.xyz")
 
-# Step 1 — discover payment methods
-methods = client.accounts.payment_methods(1)
-usdc = next(m for m in methods if m["token_symbol"] == "USDC")
+# 1. The buyer creates the payment and signs it.
+created = buyer.payments.create(
+    {
+        "chain_id": 5042002,
+        "mode": "authorize",
+        "amount": "50.00",
+        "token": "0x3600000000000000000000000000000000000000",
+        "payer": address_from_private_key(BUYER_KEY),
+        "payee": address_from_private_key(MERCHANT_KEY),
+    }
+)
+id = created["rail0_id"]
+signature = sign_payment(BUYER_KEY, created, amount="50.00")
+buyer.payments.sign(id, {"signature": signature.to_hex()})
 
-# Step 2 — create payment intent
-resp = client.payments.create_payment({
-    "payment": {
-        "payer":  "0xBuyer...",
-        "payee":  usdc["wallet_address"],
-        "token":  usdc["token_address"],
-        "amount": "50000000",   # 50 USDC (6 decimals)
-    },
-    "chain_id": usdc["chain_id"],
-    "mode": "authorize",
-})
-payment_id = resp["rail0_id"]
+# 2. The merchant authorizes: prepare, sign, submit.
+payment = merchant.payments.get(id)
+prepared = merchant.payments.authorize_prepare(id)
+raw = sign_transaction(
+    prepared["unsigned_transaction"], MERCHANT_KEY, payment=payment, operation="authorize"
+)
+merchant.payments.authorize(id, {"signed_transaction": raw})
 
-# Step 3 — payer signs EIP-3009 off-chain
-from rail0.signing import sign_authorize, SignPaymentParams, TokenDomain
-
-sig = sign_authorize(SignPaymentParams(
-    private_key="0x...",
-    payment=resp["payment"],
-    amount=int(resp["payment"]["amount"]),
-    nonce=resp["signing_payload"]["message"]["nonce"],
-    contract_address=resp["rail0_contract"],
-    token_domain=TokenDomain(
-        name="USD Coin", version="2",
-        chain_id=usdc["chain_id"], verifying_contract=usdc["token_address"],
-    ),
-))
-
-# Step 4 — submit payer signature
-client.payments.sign(payment_id, {"signature": sig.to_hex()})
-
-# Step 5 — payee fetches the unsigned authorize tx (prepare step)
-tx = client.payments.authorize_prepare(payment_id)
-# sign tx["unsigned_transaction"] with payee's key (EIP-1559)
-
-# Step 6 — broadcast signed authorize tx (async, HTTP 202)
-client.payments.authorize(payment_id, {"signed_transaction": signed_bytes})
-
-# Step 7 — payee captures the funds
-capture_tx = client.payments.capture_prepare(payment_id, {"amount": "50000000"})
-client.payments.capture(payment_id, {"signed_transaction": sign(capture_tx)})
+# 3. Once it is confirmed, the merchant captures, all or in part.
+prepared = merchant.payments.capture_prepare(id, "50.00")
+raw = sign_transaction(
+    prepared["unsigned_transaction"],
+    MERCHANT_KEY,
+    payment=payment,
+    operation="capture",
+    amount="50.00",
+)
+merchant.payments.capture(id, {"signed_transaction": raw})
 ```
+
+Runnable scripts are in [`examples/`](examples): authorize and capture, charge, refund, dispute, webhooks, payouts.
+
+Requests and answers are plain dicts, typed as `TypedDict`s: see [`requests.py`](rail0/resources/requests.py) and [`types.py`](rail0/resources/types.py).
 
 ## Payment lifecycle
 
-Each operation follows the same two-step pattern:
+Every on-chain operation is a **prepare** (returns an `unsigned_transaction`) and a **submit** (answers at once: poll `payments.get` until `in_flight` is false).
 
-1. **Prepare step** — `POST /payments/:id/operation/prepare` — returns an unsigned EIP-1559 transaction. Sign it off-chain with the payee's key.
-2. **Submit step** — `POST /payments/:id/operation` with `{"signed_transaction": "0x..."}` — broadcasts the signed tx (HTTP 202, async). Poll `get()` until status leaves `"submitting"`.
+| Operation | Who | What it does |
+| --- | --- | --- |
+| `authorize` | merchant | Moves the funds to escrow |
+| `charge` | merchant | Takes the payment in one step, without escrow (mode `charge`) |
+| `capture` | merchant | Moves escrowed funds to the merchant, all or in part |
+| `void` | merchant | Returns the escrow to the buyer, only before any capture |
+| `release` | either | Returns what was not captured to the buyer, after the authorization expired |
+| `refund` | merchant | Returns captured or charged funds, all or in part |
+| `dispute`, `close_dispute` | buyer | Opens and closes a dispute. It moves no money |
 
-```text
-                            authorizationExpiry       refundExpiry
-                                   │                       │
-  ─────────────────────────────────┼───────────────────────┼──────▶ time
-   create → sign → authorize       │   capture / void       │   refund (EIP-3009)
-                                    │   release              │
-```
+A **refund** has two prepares: the first returns a `signing_payload`, the second takes its signature and returns the transaction ([example](examples/03_refund.py)).
 
-| Operation | Caller | What it does |
-|-----------|--------|--------------|
-| `authorize_prepare` + `authorize` | payee | Prepare + broadcast the authorize tx; funds move to escrow |
-| `charge_prepare` + `charge` | payee | One-shot: authorize + capture with no escrow window |
-| `capture_prepare` + `capture` | payee | Moves escrowed funds to the merchant |
-| `void_prepare` + `void` | payee | Cancels the hold, returns funds to the payer |
-| `release_prepare` + `release` | anyone | Reclaims escrow after `authorizationExpiry` |
-| `refund_prepare` + `refund` | payee | EIP-3009 `receiveWithAuthorization` refund (no ERC-20 approve needed) |
+A wallet that broadcasts by itself (MetaMask) reports the hash instead of submitting: `submit_by_hash`, `dispute_submit_by_hash`, `close_dispute_submit_by_hash`.
 
-## Contract addresses (v9)
+An id is the payment's uuid or its `rail0_id`. Pass an `idempotency_key` to a create or a prepare that you may repeat: without it, a prepare repeated after the first transaction was sent opens a second one.
 
-| Network | Chain ID | Contract |
-|---------|----------|----------|
-| Arc Testnet | 5042002 | `0x0e393A626EfC45EBd030EBB997CDa207013C4364` |
-| Celo Sepolia | 44787 | `0x7337ce441e831ef2904b7B2f33507d655a4381d0` |
+## Amounts
 
-## API reference
-
-### `Rail0Client(base_url, **options)`
+You **send** human decimals (`"50.00"`) and **read** base units (`"50000000"`). Filters and `min_amount` are in base units too.
 
 ```python
-from rail0 import Rail0Client, debug_logger
+from rail0 import format_amount, to_base_units
 
+to_base_units("1.50", 6)  # "1500000"
+format_amount("1500000", 6)  # "1.5"
+```
+
+`to_base_units` refuses more decimals than the token has. Payments carry their token's `decimals`.
+
+## Signing
+
+| Function | Signs |
+| --- | --- |
+| `sign_payment(key, payment, amount=)` | The buyer's authorization, from `payments.create` |
+| `sign_refund(key, transaction, payment=, amount=)` | The merchant's authorization, from the first `refund_prepare` |
+| `sign_transaction(unsigned, key, payment=, operation=, amount=)` | The transaction of any prepare |
+| `sign_payout_transaction(unsigned, key, payout=, ...)` | The transfer of a payout |
+| `sign_signing_payload(key, payload, payment=, amount=)` | Any `signing_payload` |
+| `sign_transfer_with_authorization`, `sign_receive_with_authorization` | An EIP-3009 message of your own, unchecked |
+
+**What the gateway prepares is checked before your key signs it.** A compromised or misconfigured endpoint could otherwise have it sign anything: an authorization for the whole balance, a capture instead of a void. The signers compare chain, sender, recipient, function, payment id and amount with the payment you hold and the amount you typed, and raise `RefusedToSignError` on the first difference, or when something cannot be compared. They add no request.
+
+- `amount` is required for a capture and a refund. Pass it to `sign_payment` too.
+- The recipient is compared with the payment's `rail0_contract`, which comes from the same gateway: pin the contract address yourself if you need more.
+- For a key that is not local (a KMS, a browser wallet), run the checks alone: `verify_signing_payload`, `verify_unsigned_transaction`, `verify_payout_transaction`.
+
+## Client
+
+```python
 client = Rail0Client(
-    base_url="https://api.rail0.xyz",
-    headers={"Authorization": "Bearer ..."},  # optional
-    timeout=30.0,                              # seconds, default 30
-    max_retries=3,                             # default 0 (no retry)
-    retry_delay=0.2,                           # seconds base delay, doubles each attempt
-    logger=debug_logger,                       # optional — see Logging
+    "https://api.rail0.xyz",
+    headers={},  # sent with every request
+    timeout=30.0,  # seconds, for each attempt
+    max_retries=0,  # extra attempts for READS, after a network error
+    retry_delay=0.2,  # seconds, doubles each time
+    retry_on_429=False,  # wait and repeat a rate-limited request
+    retry_after_cap=60.0,  # the longest Retry-After to honor
+    logger=None,  # called once per attempt
 )
 ```
 
----
+The client keeps its connections open: use it in a `with`, or `close()` it.
 
-### Logging
+**A write is never repeated after a network error.** It may have been carried out although no answer came back: read the payment or the payout before sending it again. A success whose body is lost raises an `httpx.TransportError` instead of returning nothing.
 
-Pass any callable matching `(entry: LogEntry) -> None` as `logger`.
+`retry_on_429` covers writes too, because the gateway refuses those requests before running them. It is off by default since the wait blocks the caller.
 
-```python
-from rail0 import Rail0Client, debug_logger
+`logger=debug_logger` prints every request **with its bodies**, tokens and signed transactions included. Use it only in development.
 
-client = Rail0Client(base_url="https://api.rail0.xyz", logger=debug_logger)
-```
+### Sessions
 
-Output:
-```text
-[rail0] POST 200 https://.../payments 87ms
-[rail0] ERROR PUT https://.../payments/0x.../sign 30001ms ! TimeoutException
-```
+`auth.login(key, domain)` signs in and installs the token on the client. With a wallet elsewhere, build the text with `build_siwe_message` and pass its signature to `auth.verify`, which installs the token too. Use a client per signed-in wallet.
 
-To integrate with an existing logger:
+`auth.logout()` ends the client's session, `auth.revoke(token)` any token you hold, `auth.revoke_all(key, domain)` every session of a wallet.
 
-```python
-import logging
-log = logging.getLogger("rail0")
-
-client = Rail0Client(
-    base_url="https://api.rail0.xyz",
-    logger=lambda e: (
-        log.error("rail0 request failed", extra={"entry": e})
-        if e.error else log.debug("rail0 request", extra={"entry": e})
-    ),
-)
-```
-
----
-
-### `client.accounts`
-
-#### `.payment_methods(account_id)` → `list[dict]`
-
-Returns the active payment methods (chain + token + wallet) for an account.
-
-```python
-methods = client.accounts.payment_methods(1)
-# [{"chain_id", "chain_slug", "token_address", "token_symbol",
-#   "token_decimals", "wallet_address", "default", ...}]
-```
-
----
-
-### `client.payments`
-
-All methods return a `dict`. Errors raise `Rail0ApiError`.
-
-#### `.list()` → `list[dict]`
-
-Lists payments for the authenticated account. Requires a bearer token.
-
-#### `.get(payment_id)` → `dict`
-
-Fetches the current payment state (DB status + live on-chain escrow balances).
-
-```python
-state = client.payments.get(payment_id)
-# state["status"]                          → "authorized", "captured", …
-# state["on_chain"]["capturable_amount"]   → escrowed amount still available
-# state["on_chain"]["refundable_amount"]   → captured amount eligible for refund
-```
-
-#### `.create_payment(params)` → `dict`
-
-Creates a payment intent. Returns `signing_payload` for the payer to sign, plus `rail0_contract`.
-
-#### `.sign(payment_id, params)` → `dict`
-
-Submits the payer's EIP-712 signature as a single unified hex string.
-
-#### `.authorize_prepare(payment_id)` → `dict`
-
-Prepares the unsigned `authorize()` transaction. Called by the payee. Sign `unsigned_transaction` and pass to `authorize()`.
-
-#### `.authorize(payment_id, params)` → `dict`
-
-Broadcasts the signed authorize transaction (HTTP 202, async). Poll `.get()` until status leaves `'submitting'`.
-
-```python
-tx = client.payments.authorize_prepare(payment_id)
-# sign tx["unsigned_transaction"] with payee's key
-client.payments.authorize(payment_id, {"signed_transaction": signed_bytes})
-```
-
-#### `.charge_prepare(payment_id)` → `dict`
-
-Prepares the unsigned charge transaction (one-shot authorize + capture, no escrow window).
-
-#### `.charge(payment_id, params)` → `dict`
-
-Broadcasts the signed charge transaction (HTTP 202, async).
-
-#### `.capture_prepare(payment_id, params)` → `dict`
-
-Build the capture transaction. Partial captures are supported.
-
-```python
-tx = client.payments.capture_prepare(payment_id, {"amount": "50000000"})
-client.payments.capture(payment_id, {"signed_transaction": signed})
-```
-
-#### `.void_prepare(payment_id)` → `dict`
-
-Build the unsigned void transaction — releases all escrowed funds to the payer.
-
-#### `.void(payment_id, params)` → `dict`
-
-Broadcasts the signed void transaction (HTTP 202, async).
-
-#### `.release_prepare(payment_id, params?)` → `dict`
-
-Build the unsigned release transaction for reclaiming escrow after `authorizationExpiry`. Pass `{"caller_address": addr}` for buyer-initiated release.
-
-```python
-tx = client.payments.release_prepare(payment_id, {"caller_address": buyer_addr})
-client.payments.release(payment_id, {"signed_transaction": buyer_signed})
-```
-
-#### `.refund_prepare(payment_id, amount, *, signature?)` → `dict`
-
-Two-phase EIP-3009 `receiveWithAuthorization` refund prepare. No ERC-20 approve step is required.
-
-**Phase 1** — pass `amount` only: returns the EIP-3009 signing payload (`signing_payload`).
-
-**Phase 2** — pass `amount` + `signature` (0x-prefixed hex string): returns the unsigned on-chain refund transaction.
-
-```python
-# Phase 1 — get EIP-3009 signing payload
-phase1 = client.payments.refund_prepare(payment_id, "50000000")
-# sign phase1["signing_payload"] off-chain → signature hex
-
-# Phase 2 — get unsigned on-chain tx
-phase2 = client.payments.refund_prepare(payment_id, "50000000", signature="0x...")
-# sign phase2["unsigned_transaction"] with payee's key
-client.payments.refund(payment_id, {"signed_transaction": signed_bytes})
-```
-
-#### `.refund(payment_id, params)` → `dict`
-
-Broadcasts the signed refund transaction (HTTP 202, async).
-
----
-
-## Off-chain signing
-
-Install `rail0[signing]` to use the signing utilities.
-
-```python
-from rail0.signing import sign_authorize, sign_charge, SignPaymentParams, TokenDomain
-
-token_domain = TokenDomain(
-    name="USD Coin", version="2",
-    chain_id=84532,  # Base Sepolia
-    verifying_contract=usdc["token_address"],
-)
-
-sig = sign_authorize(SignPaymentParams(
-    private_key="0x...",   # payer's private key
-    payment=resp["payment"],
-    amount=int(resp["payment"]["amount"]),
-    nonce=resp["signing_payload"]["message"]["nonce"],
-    contract_address=resp["rail0_contract"],
-    token_domain=token_domain,
-))
-
-# sig.to_hex() — pass to client.payments.sign
-```
-
-Use `sign_charge` instead of `sign_authorize` when `mode: "charge"`.
-
----
-
-## Error handling
-
-Every 4xx / 5xx response is raised as `Rail0ApiError`:
+### Errors
 
 ```python
 from rail0 import Rail0ApiError
 
 try:
-    client.payments.authorize(payment_id, {"signedTransaction": signed})
+    client.payments.capture_prepare(id, "50.00")
 except Rail0ApiError as err:
-    print(err.status)  # HTTP status code, e.g. 422
-    print(err.error)   # contract error name, e.g. "AuthorizationExpired"
-    print(str(err))    # human-readable description
+    err.status  # 422
+    err.code  # "amount_exceeds_capturable": branch on this one
+    err.detail  # a sentence for the user, also str(err)
+    err.hint  # what to do next, when the SDK knows it
+    err.retry_after  # seconds, on a 429
 ```
 
-Common error codes:
+Network failures and timeouts are `httpx` exceptions.
 
-| Error | Cause |
-|-------|-------|
-| `PaymentAlreadyExists` | `authorize` / `charge` called twice with the same `paymentId` |
-| `PaymentNotFound` | `paymentId` does not exist |
-| `AuthorizationExpired` | `authorizationExpiry` is in the past (capture) |
-| `AuthorizationNotExpired` | `authorizationExpiry` has not passed yet (release) |
-| `RefundExpired` | `refundExpiry` is in the past |
-| `InvalidAmount` | `amount` is 0 |
-| `NotPayee` | caller is not `payment.payee` |
+### Lists
 
----
-
-## Stablecoins reference
+A list returns `{"data": [...], "meta": {...}}`, with `page`, `per_page`, `total` and `total_pages`. Payments and payouts can also be read by cursor, which stays fast on a large collection:
 
 ```python
-from rail0 import stablecoins, eip3009_tokens
-
-# All EIP-3009 tokens on Base
-tokens = eip3009_tokens("base")
-# [{"symbol": "USDC", "address": "0x833589...", "decimals": 6}]
-
-# Chain metadata
-chain = stablecoins["base"]
-print(chain.chain_id)  # 8453
+after = ""
+while after is not None:
+    page = client.payments.list(status=["authorized", "partially_captured"], after=after)
+    for payment in page["data"]:
+        ...
+    after = page["meta"].get("next_cursor")
 ```
 
----
+`chains`, `tokens`, `payment_methods` and `analytics` return their answer as it is.
+
+## Resources
+
+| | |
+| --- | --- |
+| `client.auth` | `login`, `verify`, `get_nonce`, `prove_address`, `logout`, `revoke`, `revoke_all` |
+| `client.payments` | `create`, `list`, `get`, `update`, `sign`, `transactions`, `get_transaction`, `redrive`, `disputes`, the prepare and submit of each operation, and the generic `prepare`, `submit`, `submit_by_hash` |
+| `client.disputes` | `list` |
+| `client.payment_methods` | `list`: what a merchant accepts. No session needed |
+| `client.accounts` | `get`, `update` |
+| `client.wallets` | `list`, `get`, `create`, `update`, `delete`, `balances`, `add_token`, `remove_token`, `enable_token`, `disable_token` |
+| `client.webhooks` | `list`, `create`, `get`, `update`, `delete`, `enable`, `disable`, `rotate_secret`, `reset_circuit`, `test`, `event_callbacks`, `redeliver` |
+| `client.events` | `list`: the same events, to poll |
+| `client.payout_destinations` | `list`, `create`, `get`, `update`, `delete`, `reserves`, `confirm`, `events` |
+| `client.payouts` | `list`, `get`, `events`, `prepare`, `submit`, `resend`, `cancel`, `submit_by_hash`, `sign_and_submit`, `prepare_and_submit` |
+| `client.analytics` | `summary`, `timeseries`, `breakdown` |
+| `client.chains`, `client.tokens` | `list` |
+| `client.health` | `get` |
+
+`resolve_chain(client.chains.list(), "arc")` picks a chain by slug or id.
+
+### Webhooks
+
+```python
+from rail0 import verify_webhook_signature
+
+valid = verify_webhook_signature(
+    body=raw_body,  # the bytes received, before any parsing
+    signature=headers.get("X-Rail0-Signature"),
+    timestamp=headers.get("X-Rail0-Timestamp"),
+    secret=shared_secret,
+)
+```
+
+It never raises: answer 401 when it is false. After `rotate_secret`, deliveries also carry `X-Rail0-Signature-Previous`, signed with the old secret for a while ([example](examples/05_webhooks.py)).
+
+### Payouts
+
+```python
+from rail0 import PayoutSubmitError
+
+try:
+    payout = client.payouts.prepare_and_submit(
+        {"destination_id": destination["id"], "amount": "250.00"},
+        MERCHANT_KEY,
+        destination=destination,
+        decimals=6,  # from your own records
+    )
+except PayoutSubmitError as err:
+    payout = client.payouts.get(err.payout_id)  # signed: it may be on its way
+```
+
+Preparing another payout after a `PayoutSubmitError` can pay twice. A destination must be confirmed with a proof transfer first ([example](examples/06_payouts.py)).
+
+### Dispute reasons
+
+`DISPUTE_OPEN_REASONS` and `DISPUTE_CLOSE_REASONS` list the codes to send. `lookup_dispute_reason(value, "open")` turns a code or its on-chain bytes32 into its description.
+
+### Stablecoins
+
+`stablecoins`, `chain_info`, `eip3009_tokens` and `eip2612_tokens` are a static table of addresses. What the gateway accepts is `client.tokens.list(active=True)`.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
 pytest
-mypy rail0
-ruff check rail0 tests
-
-# Regenerate rail0/resources/types.py after an API change:
-# 1. Update the schema in rail0-api (sibling repo),
-#    or set RAIL0_SCHEMA_PATH to point to a local file.
-# 2. Regenerate:
-python3 gen/generate.py
+ruff check . && ruff format --check .
+mypy rail0 tests
 ```
 
-## Project structure
+`rail0/resources/types.py` and `rail0/dispute_reasons.py` are generated from the gateway's OpenAPI:
 
-```text
-gen/
-  generate.py       regenerates rail0/resources/types.py from the schema
-
-rail0/
-  __init__.py       public re-exports
-  client.py         Rail0Client — entry point
-  signing.py        EIP-712 / EIP-3009 off-chain signing (optional dep)
-  stablecoins.py    stablecoin address registry
-
-  core/
-    error.py        Rail0ApiError
-    http.py         HttpClient (httpx, timeout, retry, logging)
-
-  resources/
-    types.py        TypedDict shapes
-    accounts.py     AccountsResource
-    payments.py     PaymentsResource
-
-tests/
-  test_client.py
-  test_signing.py
-  test_http.py
+```bash
+RAIL0_SCHEMA_PATH=/path/to/openapi.json python gen/generate.py
 ```
 
----
+Use the spec of a released gateway. By default it reads `../rail0-gateway/docs/openapi.json`.
+
+`tests/fixtures/ts_sdk_vectors.json` holds signatures made by the TypeScript SDK: the tests check that this one produces the same bytes.
 
 ## License
 
-[MIT](LICENSE)
+MIT

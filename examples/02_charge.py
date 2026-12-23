@@ -1,45 +1,36 @@
-"""One-shot payment: charge (authorize + capture in a single transaction)
+"""One-step payment: the buyer signs, the merchant charges. No escrow."""
 
-Funds go directly to the payee with no hold period.
-Use this when the merchant can fulfil the order immediately.
+from rail0 import Rail0Client, address_from_private_key, sign_payment, sign_transaction
 
-On-chain flow:
-  buyer signs EIP-3009 → charge()   funds move buyer → merchant (minus fee)
-"""
+BASE_URL = "https://api.rail0.xyz"
+DOMAIN = "api.rail0.xyz"
 
-import time
+# Public Hardhat test keys. Never put a real key in the code.
+BUYER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+MERCHANT_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 
-from rail0 import Rail0ApiError, Rail0Client
+with Rail0Client(BASE_URL) as buyer, Rail0Client(BASE_URL) as merchant:
+    buyer.auth.login(BUYER_KEY, DOMAIN)
+    merchant.auth.login(MERCHANT_KEY, DOMAIN)
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+    created = buyer.payments.create(
+        {
+            "chain_id": 5042002,  # Arc Testnet
+            "mode": "charge",
+            "amount": "25.00",
+            "token": "0x3600000000000000000000000000000000000000",  # USDC
+            "payer": address_from_private_key(BUYER_KEY),
+            "payee": address_from_private_key(MERCHANT_KEY),
+        },
+        idempotency_key="cart-1042",  # repeating the call returns the same payment
+    )
+    payment_id = created["rail0_id"]
+    signature = sign_payment(BUYER_KEY, created, amount="25.00")
+    buyer.payments.sign(payment_id, {"signature": signature.to_hex()})
 
-PAYMENT_ID = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
-
-now = int(time.time())
-
-payment = {
-    "payer": "0xBuyerAddress000000000000000000000000000000",
-    "payee": "0xMerchantAddress0000000000000000000000000000",
-    "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  # USDC on Base
-    "maxAmount": "100000000",
-    "authorizationExpiry": now + 60 * 60 * 24,
-    "refundExpiry": now + 60 * 60 * 24 * 7,
-    "feeBps": 50,
-    "feeReceiver": "0xFeeReceiverAddress000000000000000000000000",
-}
-
-# Fetch the charge-specific nonce (different from the authorize nonce)
-nonce = client.payments.charge_nonce(PAYMENT_ID, payment["payer"])["nonce"]
-
-try:
-    charge_tx = client.payments.charge(PAYMENT_ID, {
-        "payment": payment,
-        "amount": "25000000",  # 25 USDC
-        "v": 27,
-        "r": "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "s": "0x2222222222222222222222222222222222222222222222222222222222222222",
-    })
-    print(f"Charged: {charge_tx['transactionHash']} — status: {charge_tx['status']}")
-except Rail0ApiError as err:
-    print(f"Charge failed [{err.error}]: {err}")
-    raise
+    payment = merchant.payments.get(payment_id)
+    prepared = merchant.payments.charge_prepare(payment_id)
+    raw = sign_transaction(
+        prepared["unsigned_transaction"], MERCHANT_KEY, payment=payment, operation="charge"
+    )
+    print(merchant.payments.charge(payment_id, {"signed_transaction": raw})["status"])

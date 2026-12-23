@@ -1,120 +1,67 @@
-"""Standard two-step payment flow: authorize → capture
+"""Escrow flow: create, sign, authorize, capture.
 
-The buyer locks funds in escrow using an EIP-3009 signature (authorize).
-The merchant releases them once the order is fulfilled (capture).
-If something goes wrong before capture the merchant can void,
-or anyone can call release after authorizationExpiry.
-
-On-chain flow:
-  buyer signs EIP-3009 → authorize()   funds move buyer → escrow
-  merchant             → capture()     funds move escrow → merchant (minus fee)
-  merchant             → void()        alternative: funds move escrow → buyer
-  anyone               → release()     fallback after authorizationExpiry
+Each party acts from its own session: the buyer creates and signs the payment, the merchant
+authorizes it (funds to escrow) and captures it (escrow to merchant). Instead of a capture, the
+merchant can void it; once the authorization has expired, either party can release it.
 """
 
 import time
 
-from rail0 import Rail0ApiError, Rail0Client
+from rail0 import Rail0Client, address_from_private_key, sign_payment, sign_transaction
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+BASE_URL = "https://api.rail0.xyz"
+DOMAIN = "api.rail0.xyz"
+AMOUNT = "50.00"
 
-# ----------------------------------------------------------------
-# Shared payment configuration
-# A unique ID for this payment — in practice derive it from your
-# order ID, e.g. keccak256(abi.encode("order", orderId)).
-# ----------------------------------------------------------------
+# Public Hardhat test keys. Never put a real key in the code.
+BUYER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+MERCHANT_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 
-PAYMENT_ID = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 
-now = int(time.time())
+def settle(client: Rail0Client, payment_id: str) -> None:
+    """Wait until no transaction of the payment is on its way."""
+    while client.payments.get(payment_id).get("in_flight"):
+        time.sleep(3)
 
-payment = {
-    "payer": "0xBuyerAddress000000000000000000000000000000",
-    "payee": "0xMerchantAddress0000000000000000000000000000",
-    "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  # USDC on Base
-    "maxAmount": "100000000",  # 100 USDC (6 decimals)
-    "authorizationExpiry": now + 60 * 60 * 24,    # merchant has 24 h to capture
-    "refundExpiry": now + 60 * 60 * 24 * 7,       # refund window: 7 days
-    "feeBps": 50,                                  # 0.5% protocol fee
-    "feeReceiver": "0xFeeReceiverAddress000000000000000000000000",
-}
 
-# ----------------------------------------------------------------
-# Step 1 — Buyer fetches the authorize nonce, signs EIP-3009, calls authorize
-# ----------------------------------------------------------------
+with Rail0Client(BASE_URL) as buyer, Rail0Client(BASE_URL) as merchant:
+    buyer.auth.login(BUYER_KEY, DOMAIN)
+    merchant.auth.login(MERCHANT_KEY, DOMAIN)
 
-# Fetch the nonce the EIP-3009 signature must use.
-nonce_response = client.payments.authorize_nonce(PAYMENT_ID, payment["payer"])
-nonce = nonce_response["nonce"]
+    # 1. The buyer creates the payment and signs its authorization.
+    created = buyer.payments.create(
+        {
+            "chain_id": 5042002,  # Arc Testnet
+            "mode": "authorize",
+            "amount": AMOUNT,
+            "token": "0x3600000000000000000000000000000000000000",  # USDC
+            "payer": address_from_private_key(BUYER_KEY),
+            "payee": address_from_private_key(MERCHANT_KEY),
+        }
+    )
+    payment_id = created["rail0_id"]
+    signature = sign_payment(BUYER_KEY, created, amount=AMOUNT)
+    buyer.payments.sign(payment_id, {"signature": signature.to_hex()})
 
-# The buyer builds and signs transferWithAuthorization off-chain:
-#
-#   from rail0.signing import sign_authorize, SignPaymentParams, TokenDomain
-#
-#   sig = sign_authorize(SignPaymentParams(
-#       private_key="0x...",
-#       payment=payment,
-#       amount=50_000_000,
-#       nonce=nonce,
-#       contract_address=RAIL0_CONTRACT_ADDRESS,
-#       token_domain=TokenDomain(
-#           name="USD Coin",
-#           version="2",
-#           chain_id=8453,
-#           verifying_contract=payment["token"],
-#       ),
-#   ))
+    # 2. The merchant authorizes. The payment is what the transaction is checked against.
+    payment = merchant.payments.get(payment_id)
+    prepared = merchant.payments.authorize_prepare(payment_id)
+    raw = sign_transaction(
+        prepared["unsigned_transaction"], MERCHANT_KEY, payment=payment, operation="authorize"
+    )
+    merchant.payments.authorize(payment_id, {"signed_transaction": raw})
+    settle(merchant, payment_id)
 
-try:
-    auth_tx = client.payments.authorize(PAYMENT_ID, {
-        "payment": payment,
-        "amount": "50000000",  # 50 USDC
-        "v": 27,               # from signature
-        "r": "0x1111111111111111111111111111111111111111111111111111111111111111",
-        "s": "0x2222222222222222222222222222222222222222222222222222222222222222",
-    })
-    print(f"Authorized: {auth_tx['transactionHash']} — status: {auth_tx['status']}")
-    print(f"Nonce used: {nonce}")
-except Rail0ApiError as err:
-    # Common errors: TokenNotAccepted, InvalidAmount, PaymentAlreadyExists
-    print(f"Authorize failed [{err.error}]: {err}")
-    raise
+    # 3. The merchant captures, once the goods are on their way.
+    prepared = merchant.payments.capture_prepare(payment_id, AMOUNT)
+    raw = sign_transaction(
+        prepared["unsigned_transaction"],
+        MERCHANT_KEY,
+        payment=payment,
+        operation="capture",
+        amount=AMOUNT,
+    )
+    merchant.payments.capture(payment_id, {"signed_transaction": raw})
+    settle(merchant, payment_id)
 
-# ----------------------------------------------------------------
-# Step 2a — Merchant captures 50 USDC (happy path)
-# ----------------------------------------------------------------
-
-try:
-    capture_tx = client.payments.capture(PAYMENT_ID, {
-        "payment": payment,
-        "amount": "50000000",
-    })
-    print(f"Captured: {capture_tx['transactionHash']}")
-except Rail0ApiError as err:
-    # Common errors: AuthorizationExpired, InvalidCaptureAmount, PaymentMismatch
-    print(f"Capture failed [{err.error}]: {err}")
-    raise
-
-# ----------------------------------------------------------------
-# Step 2b — Merchant voids (alternative: order cancelled)
-# Uncomment to use instead of capture.
-# ----------------------------------------------------------------
-
-# void_tx = client.payments.void(PAYMENT_ID, {"payment": payment})
-# print(f"Voided: {void_tx['transactionHash']}")
-
-# ----------------------------------------------------------------
-# Step 2c — Release (fallback: merchant never captured)
-# Only callable after authorizationExpiry. Anyone can call this.
-# ----------------------------------------------------------------
-
-# release_tx = client.payments.release(PAYMENT_ID, {"payment": payment})
-# print(f"Released: {release_tx['transactionHash']}")
-
-# ----------------------------------------------------------------
-# Inspect on-chain state at any point
-# ----------------------------------------------------------------
-
-state = client.payments.get(PAYMENT_ID)
-print(f"Payment state: {state['state']}")
-# {"exists": True, "capturableAmount": "0", "refundableAmount": "50000000"}
+    print(merchant.payments.get(payment_id)["status"])

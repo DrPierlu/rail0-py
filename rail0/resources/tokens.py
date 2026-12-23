@@ -1,24 +1,28 @@
-# GENERATED — DO NOT EDIT. Run `python gen/generate.py` to regenerate.
 from __future__ import annotations
 
-from typing import List, Optional, TypedDict
+from typing import cast
 
 from ..core.http import HttpClient
+from ..core.path import query
+from .types import Token
 
-
-class Token(TypedDict):
-    chain_id: int
-    chain_slug: str
-    symbol: str
-    address: str
-    decimals: int
+Tokens = list[Token]
 
 
 class TokensResource:
     def __init__(self, http: HttpClient) -> None:
         self._http = http
 
-    def list(self, chain_id: Optional[int] = None) -> List[Token]:
-        """List active tokens. Pass chain_id to filter by chain."""
-        path = f"/tokens?chain_id={chain_id}" if chain_id else "/tokens"
-        return self._http.get(path)
+    def list(
+        self,
+        *,
+        chain_id: int | None = None,
+        symbol: str | None = None,
+        active: bool | None = None,
+    ) -> Tokens:
+        """The gateway's tokens, RETIRED ones included: old payments still refer to them.
+
+        Pass ``active=True`` to offer only what a new payment can use.
+        """
+        params = {"chain_id": chain_id, "symbol": symbol, "active": active}
+        return cast(Tokens, self._http.get("/tokens" + query(params)))

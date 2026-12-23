@@ -1,676 +1,294 @@
 #!/usr/bin/env python3
-"""
-Code generator for the RAIL0 Python SDK.
+"""Generate the SDK's response types and dispute-reason dictionary from the gateway's OpenAPI.
 
-Reads the OpenAPI schema from ../rail0-api/docs/openapi.json
-(or the path in the RAIL0_SCHEMA_PATH env var) and writes:
-  - rail0/resources/types.py
-  - rail0/resources/accounts.py
-  - rail0/resources/payments.py
-  - rail0/resources/chains.py
-  - rail0/resources/tokens.py
-
-Usage:
     python gen/generate.py
+
+Writes ``rail0/resources/types.py`` and ``rail0/dispute_reasons.py``. Everything else is written
+by hand: the resources, and ``rail0/resources/requests.py`` for what the spec does not name.
+
+The spec is ``$RAIL0_SCHEMA_PATH``, or ``../rail0-gateway/docs/openapi.json``. Use the spec of a
+RELEASED gateway, not of the branch that happens to be checked out next door.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+import textwrap
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any
 
-# ---------------------------------------------------------------------------
-# Paths
-# ---------------------------------------------------------------------------
+from Crypto.Hash import keccak
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-REPO_ROOT = SCRIPT_DIR.parent
-
-DEFAULT_SCHEMA_PATH = REPO_ROOT.parent / "rail0-api" / "docs" / "openapi.json"
-SCHEMA_PATH = Path(os.environ.get("RAIL0_SCHEMA_PATH", str(DEFAULT_SCHEMA_PATH)))
-RESOURCES_DIR = REPO_ROOT / "rail0" / "resources"
-
-# ---------------------------------------------------------------------------
-# Helpers for types.py generation
-# ---------------------------------------------------------------------------
-
-# Schemas whose type is `string` (no `properties`) — emitted as simple aliases.
-PRIMITIVE_ALIASES: Dict[str, str] = {
-    "Address": "Checksummed or lowercase Ethereum address (42 chars, 0x-prefixed).",
-    "Bytes32": "32-byte value, hex-encoded (66 chars, 0x-prefixed). Used for payment IDs, hashes, and signature components.",
-    "Uint256String": "Unsigned 256-bit integer serialised as a decimal string. Avoids precision loss for large amounts.",
-}
-
-# Schema name → Python class name overrides.
-CLASS_NAME_OVERRIDES: Dict[str, str] = {
-    "Error": "ApiErrorBody",
-}
-
-# Fields that are Python keywords and must be renamed.
-# Maps (schema_name, json_field_name) → python_field_name.
-KEYWORD_RENAMES: Dict[Tuple[str, str], str] = {
-    ("EIP3009Message", "from"): "from_",
-}
-
-# Desired output order (dependency order).  Schemas not listed here are
-# appended after all listed ones in the order they appear in the source file.
-EMIT_ORDER = [
-    "Address",
-    "Bytes32",
-    "Uint256String",
-    "PaymentConfig",
-    "PaymentInput",
-    "EIP712Domain",
-    "EIP3009Message",
-    "SigningPayload",
-    "CreatePaymentRequest",
-    "PayerSignatureRequest",
-    "CapturePaymentRequest",
-    "SubmitTransactionRequest",
-    "SubmitTransactionAcceptedResponse",
-    "ReleaseRequest",
-    "RefundPaymentRequest",
-    "CreatePaymentResponse",
-    "PayerSignatureResponse",
-    "GetPaymentResponse",
-    "PrepareTransactionResponse",
-    "PaymentMethod",
-    "WalletToken",
-    "PaymentSummary",
-    "TransactionRecord",
-    "Transaction",
-    "Error",
-]
-
-
-def ref_name(ref: str) -> str:
-    """Extract schema name from a $ref string."""
-    return ref.split("/")[-1]
-
-
-def python_class_name(schema_name: str) -> str:
-    return CLASS_NAME_OVERRIDES.get(schema_name, schema_name)
-
-
-def resolve_field_type(
-    prop_schema: Dict[str, Any],
-    schemas: Dict[str, Any],
-) -> str:
-    """
-    Return the Python type annotation string for a single property schema.
-    """
-    # Direct $ref
-    if "$ref" in prop_schema:
-        return python_class_name(ref_name(prop_schema["$ref"]))
-
-    # allOf with a single $ref (OpenAPI pattern for adding a description to a $ref)
-    if "allOf" in prop_schema:
-        items = prop_schema["allOf"]
-        if len(items) == 1 and "$ref" in items[0]:
-            return python_class_name(ref_name(items[0]["$ref"]))
-
-    typ = prop_schema.get("type")
-
-    if typ == "string":
-        if "enum" in prop_schema:
-            vals = ", ".join(f'"{v}"' for v in prop_schema["enum"])
-            return f"Literal[{vals}]"
-        return "str"
-
-    if typ == "integer":
-        return "int"
-
-    if typ == "number":
-        return "float"
-
-    if typ == "boolean":
-        return "bool"
-
-    if typ == "array":
-        items = prop_schema.get("items", {})
-        if "$ref" in items:
-            return f"List[{python_class_name(ref_name(items['$ref']))}]"
-        if items.get("type") == "object":
-            return "List[Dict[str, Any]]"
-        # Fallback for other array item types
-        inner = resolve_field_type(items, schemas)
-        return f"List[{inner}]"
-
-    if typ == "object":
-        return "Dict[str, Any]"
-
-    # Fallback
-    return "Any"
-
-
-def emit_alias(name: str, description: str) -> str:
-    lines = [f"{name} = str", f'"""{description}"""', "", ""]
-    return "\n".join(lines)
-
-
-def emit_typeddict(
-    schema_name: str,
-    schema: Dict[str, Any],
-    schemas: Dict[str, Any],
-) -> str:
-    class_name = python_class_name(schema_name)
-    description = schema.get("description", "")
-    required_fields: Set[str] = set(schema.get("required", []))
-    properties: Dict[str, Any] = schema.get("properties", {})
-
-    # Split into required and optional field lists (preserving source order)
-    req_fields: List[Tuple[str, str, str, str]] = []   # (json_name, py_name, type_str, desc)
-    opt_fields: List[Tuple[str, str, str, str]] = []
-
-    for json_name, prop_schema in properties.items():
-        # Handle Python keyword renames
-        py_name = KEYWORD_RENAMES.get((schema_name, json_name), json_name)
-        type_str = resolve_field_type(prop_schema, schemas)
-        prop_desc = prop_schema.get("description", "")
-
-        if json_name in required_fields:
-            req_fields.append((json_name, py_name, type_str, prop_desc))
-        else:
-            opt_fields.append((json_name, py_name, type_str, prop_desc))
-
-    lines: List[str] = []
-
-    has_required = bool(req_fields)
-    has_optional = bool(opt_fields)
-
-    if has_required and has_optional:
-        # Inheritance pattern: _<Name>Required base + <Name>(base, total=False)
-        base_name = f"_{class_name}Required"
-
-        # Base class (all required fields)
-        lines.append(f"class {base_name}(TypedDict):")
-        if description:
-            lines.append(f'    """{description}"""')
-            lines.append("")
-        for (json_name, py_name, type_str, prop_desc) in req_fields:
-            if py_name != json_name:
-                lines.append(f'    # JSON key: "{json_name}"')
-            lines.append(f"    {py_name}: {type_str}")
-        lines.append("")
-        lines.append("")
-
-        # Subclass for optional fields
-        lines.append(f"class {class_name}({base_name}, total=False):")
-        for (json_name, py_name, type_str, prop_desc) in opt_fields:
-            if py_name != json_name:
-                lines.append(f'    # JSON key: "{json_name}"')
-            lines.append(f"    {py_name}: {type_str}")
-
-    elif not has_required:
-        # All optional
-        lines.append(f"class {class_name}(TypedDict, total=False):")
-        if description:
-            lines.append(f'    """{description}"""')
-            lines.append("")
-        if not properties:
-            lines.append("    ...")
-        else:
-            for (json_name, py_name, type_str, prop_desc) in opt_fields:
-                if py_name != json_name:
-                    lines.append(f'    # JSON key: "{json_name}"')
-                lines.append(f"    {py_name}: {type_str}")
-
-    else:
-        # All required
-        lines.append(f"class {class_name}(TypedDict):")
-        if description:
-            lines.append(f'    """{description}"""')
-            lines.append("")
-        if not properties:
-            lines.append("    ...")
-        else:
-            for (json_name, py_name, type_str, prop_desc) in req_fields:
-                if py_name != json_name:
-                    lines.append(f'    # JSON key: "{json_name}"')
-                lines.append(f"    {py_name}: {type_str}")
-
-    lines.append("")
-    lines.append("")
-    lines.append("")
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# Generate types.py
-# ---------------------------------------------------------------------------
-
-def generate_types(schemas: Dict[str, Any], output_path: Path) -> None:
-    # Determine emit order: use EMIT_ORDER first, then any remaining schemas.
-    ordered_names: List[str] = []
-    for name in EMIT_ORDER:
-        if name in schemas:
-            ordered_names.append(name)
-    for name in schemas:
-        if name not in ordered_names:
-            ordered_names.append(name)
-
-    parts: List[str] = []
-
-    # File header
-    parts.append('''\
-# GENERATED — DO NOT EDIT. Run `python gen/generate.py` to regenerate.
-"""
-Public types for the RAIL0 Python SDK.
-
-All types mirror the OpenAPI schema in rail0-api/docs/openapi.json.
-Request / response bodies use camelCase keys to match the JSON wire format.
-
-This file is generated — do not hand-edit. Run `python gen/generate.py` to regenerate.
-"""
-
-from __future__ import annotations
-
-from typing import Any, Dict, List, Literal
-from typing_extensions import TypedDict
-''')
-
-    # ---- Primitive aliases ----
-    parts.append("\n# ================================================================\n")
-    parts.append("#  Primitive aliases\n")
-    parts.append("# ================================================================\n\n")
-
-    for name in ordered_names:
-        if name in PRIMITIVE_ALIASES:
-            parts.append(emit_alias(name, PRIMITIVE_ALIASES[name]))
-
-    # ---- TypedDicts ----
-    sections = [
-        ("Core models", ["PaymentConfig", "PaymentInput", "EIP712Domain", "EIP3009Message", "SigningPayload"]),
-        ("Request bodies", ["CreatePaymentRequest", "PayerSignatureRequest", "CapturePaymentRequest",
-                            "SubmitTransactionRequest", "SubmitTransactionAcceptedResponse",
-                            "ReleaseRequest", "RefundPaymentRequest"]),
-        ("Response shapes", ["CreatePaymentResponse", "PayerSignatureResponse", "GetPaymentResponse",
-                              "PrepareTransactionResponse", "PaymentMethod",
-                              "WalletToken", "PaymentSummary", "TransactionRecord",
-                              "Transaction", "Error"]),
-    ]
-
-    # Collect which names are in a section
-    sectioned: Set[str] = set()
-    for _, names in sections:
-        sectioned.update(names)
-
-    for section_title, section_names in sections:
-        emitted_any = False
-        for name in section_names:
-            if name not in schemas:
-                continue
-            schema = schemas[name]
-            if name in PRIMITIVE_ALIASES:
-                continue  # already emitted above
-            if not emitted_any:
-                parts.append(
-                    f"# ================================================================\n"
-                    f"#  {section_title}\n"
-                    f"# ================================================================\n\n\n"
-                )
-                emitted_any = True
-            parts.append(emit_typeddict(name, schema, schemas))
-
-    # Any schema not covered by sections or primitives
-    remainder = [n for n in ordered_names if n not in sectioned and n not in PRIMITIVE_ALIASES]
-    if remainder:
-        parts.append(
-            "\n# ================================================================\n"
-            "#  Other\n"
-            "# ================================================================\n\n\n"
-        )
-        for name in remainder:
-            schema = schemas[name]
-            parts.append(emit_typeddict(name, schema, schemas))
-
-    # Also add extra hardcoded types
-    parts.append('''
-# ================================================================
-#  Pagination helpers (not in OpenAPI spec)
-# ================================================================
-
-
-class PageMeta(TypedDict):
-    """Pagination metadata returned by list endpoints."""
-
-    page: int
-    per_page: int
-    total: int
-
-
-class PaginatedResponse(TypedDict):
-    """Generic paginated list response."""
-
-    data: List[Any]
-    meta: PageMeta
-''')
-
-    output = "".join(parts).rstrip("\n") + "\n"
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w") as f:
-        f.write(output)
-
-    print(f"Generated {output_path}")
-
-
-# ---------------------------------------------------------------------------
-# Generate resource files
-# ---------------------------------------------------------------------------
-
-FILE_HEADER = "# GENERATED — DO NOT EDIT. Run `python gen/generate.py` to regenerate."
-
-
-def generate_chains(output_path: Path) -> None:
-    content = f'''{FILE_HEADER}
-from __future__ import annotations
-
-from typing import List, TypedDict
-
-from ..core.http import HttpClient
-
-
-class Blockchain(TypedDict):
-    chain_id: int
-    name: str
-    slug: str
-    network_type: str
-    explorer_url: str
-
-
-class ChainsResource:
-    def __init__(self, http: HttpClient) -> None:
-        self._http = http
-
-    def list(self) -> List[Blockchain]:
-        """List all active blockchains supported by RAIL0."""
-        return self._http.get("/blockchains")
-'''
-    output_path.write_text(content)
-    print(f"Generated {output_path}")
-
-
-def generate_tokens(output_path: Path) -> None:
-    content = f'''{FILE_HEADER}
-from __future__ import annotations
-
-from typing import List, Optional, TypedDict
-
-from ..core.http import HttpClient
-
-
-class Token(TypedDict):
-    chain_id: int
-    chain_slug: str
-    symbol: str
-    address: str
-    decimals: int
-
-
-class TokensResource:
-    def __init__(self, http: HttpClient) -> None:
-        self._http = http
-
-    def list(self, chain_id: Optional[int] = None) -> List[Token]:
-        """List active tokens. Pass chain_id to filter by chain."""
-        path = f"/tokens?chain_id={{chain_id}}" if chain_id else "/tokens"
-        return self._http.get(path)
-'''
-    output_path.write_text(content)
-    print(f"Generated {output_path}")
-
-
-def generate_accounts(output_path: Path) -> None:
-    content = f'''{FILE_HEADER}
-from __future__ import annotations
-
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
-
-from ..core.http import HttpClient
-from .types import PageMeta, PaginatedResponse, PaymentMethod, WalletToken
-
-
-class AccountsResource:
-    def __init__(self, http: HttpClient) -> None:
-        self._http = http
-
-    def payment_methods(self, account_id: str) -> List[PaymentMethod]:
-        """Return the active payment methods (chain + token + wallet) for the given account."""
-        return self._http.get(f"/accounts/{{account_id}}/payment-methods")
-
-    def wallets(
-        self,
-        account_id: str,
-        *,
-        chain_id: Optional[int] = None,
-        chain_slug: Optional[str] = None,
-        token_symbol: Optional[str] = None,
-        active: Optional[bool] = None,
-        page: Optional[int] = None,
-        per_page: Optional[int] = None,
-    ) -> PaginatedResponse:
-        """List wallet tokens for an account. Public — no JWT required."""
-        params: Dict[str, Any] = {{}}
-        if chain_id is not None:
-            params["chain_id"] = chain_id
-        if chain_slug is not None:
-            params["chain_slug"] = chain_slug
-        if token_symbol is not None:
-            params["token_symbol"] = token_symbol
-        if active is not None:
-            params["active"] = "true" if active else "false"
-        if page is not None:
-            params["page"] = page
-        if per_page is not None:
-            params["per_page"] = per_page
-        qs = ("?" + urlencode(params)) if params else ""
-        return self._http.get(f"/accounts/{{account_id}}/wallets{{qs}}")
-
-    def wallet(self, account_id: str, wallet_id: str) -> WalletToken:
-        """Fetch a single wallet token by id for the given account."""
-        return self._http.get(f"/accounts/{{account_id}}/wallets/{{wallet_id}}")
-'''
-    output_path.write_text(content)
-    print(f"Generated {output_path}")
-
-
-def generate_payments(output_path: Path) -> None:
-    content = f'''{FILE_HEADER}
-from __future__ import annotations
-
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
-
-from ..core.http import HttpClient
-from .types import (
-    CreatePaymentRequest,
-    CreatePaymentResponse,
-    CapturePaymentRequest,
-    PageMeta,
-    PaginatedResponse,
-    PayerSignatureRequest,
-    PayerSignatureResponse,
-    PrepareTransactionResponse,
-    ReleaseRequest,
-    SubmitTransactionRequest,
-    SubmitTransactionAcceptedResponse,
-    WalletToken,
+ROOT = Path(__file__).resolve().parent.parent
+SPEC = Path(
+    os.environ.get("RAIL0_SCHEMA_PATH", ROOT.parent / "rail0-gateway" / "docs" / "openapi.json")
 )
+HEADER = '''"""{doc}
 
+GENERATED by gen/generate.py: do not edit.
+"""
 
-class PaymentsResource:
-    def __init__(self, http: HttpClient) -> None:
-        self._http = http
-
-    def list(
-        self,
-        *,
-        status: Optional[str] = None,
-        mode: Optional[str] = None,
-        payer: Optional[str] = None,
-        payee: Optional[str] = None,
-        token: Optional[str] = None,
-        page: Optional[int] = None,
-        per_page: Optional[int] = None,
-    ) -> PaginatedResponse:
-        """List payments for the authenticated wallet (requires JWT)."""
-        params: Dict[str, Any] = {{}}
-        if status is not None:
-            params["status"] = status
-        if mode is not None:
-            params["mode"] = mode
-        if payer is not None:
-            params["payer"] = payer
-        if payee is not None:
-            params["payee"] = payee
-        if token is not None:
-            params["token"] = token
-        if page is not None:
-            params["page"] = page
-        if per_page is not None:
-            params["per_page"] = per_page
-        qs = ("?" + urlencode(params)) if params else ""
-        return self._http.get(f"/payments{{qs}}")
-
-    def create(self, params: CreatePaymentRequest) -> CreatePaymentResponse:
-        """Create a payment intent. Returns the EIP-712 signingPayload for the payer to sign."""
-        return self._http.post("/payments", dict(params))
-
-    def get(self, rail0_id: str) -> Any:
-        """Fetch current payment state (DB status + live on-chain amounts)."""
-        return self._http.get(f"/payments/{{rail0_id}}")
-
-    def transactions(
-        self,
-        rail0_id: str,
-        *,
-        operation: Optional[str] = None,
-        status: Optional[str] = None,
-        page: Optional[int] = None,
-        per_page: Optional[int] = None,
-    ) -> PaginatedResponse:
-        """List on-chain transactions for a payment."""
-        params: Dict[str, Any] = {{}}
-        if operation is not None:
-            params["operation"] = operation
-        if status is not None:
-            params["status"] = status
-        if page is not None:
-            params["page"] = page
-        if per_page is not None:
-            params["per_page"] = per_page
-        qs = ("?" + urlencode(params)) if params else ""
-        return self._http.get(f"/payments/{{rail0_id}}/transactions{{qs}}")
-
-    def sign(self, payment_id: str, params: PayerSignatureRequest) -> PayerSignatureResponse:
-        """Submit the payer's EIP-712 signature (v, r, s)."""
-        return self._http.put(f"/payments/{{payment_id}}/sign", dict(params))
-
-    # ── Authorize ────────────────────────────────────────────────────────
-
-    def authorize_prepare(self, payment_id: str) -> PrepareTransactionResponse:
-        """Prepare the unsigned authorize() transaction. Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/authorize/prepare")
-
-    def authorize(self, payment_id: str, params: SubmitTransactionRequest) -> SubmitTransactionAcceptedResponse:
-        """Broadcast a signed authorize transaction (HTTP 202, async). Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/authorize", dict(params))
-
-    # ── Charge ───────────────────────────────────────────────────────────
-
-    def charge_prepare(self, payment_id: str) -> PrepareTransactionResponse:
-        """Prepare the unsigned charge() transaction (one-shot, no escrow). Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/charge/prepare")
-
-    def charge(self, payment_id: str, params: SubmitTransactionRequest) -> SubmitTransactionAcceptedResponse:
-        """Broadcast a signed charge transaction (HTTP 202, async). Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/charge", dict(params))
-
-    # ── Capture ──────────────────────────────────────────────────────────
-
-    def capture_prepare(self, payment_id: str, params: CapturePaymentRequest) -> PrepareTransactionResponse:
-        """Build the unsigned capture() transaction. Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/capture/prepare", dict(params))
-
-    def capture(self, payment_id: str, params: SubmitTransactionRequest) -> SubmitTransactionAcceptedResponse:
-        """Broadcast a signed capture transaction (HTTP 202, async). Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/capture", dict(params))
-
-    # ── Void ─────────────────────────────────────────────────────────────
-
-    def void_prepare(self, payment_id: str) -> PrepareTransactionResponse:
-        """Build the unsigned void() transaction. Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/void/prepare")
-
-    def void(self, payment_id: str, params: SubmitTransactionRequest) -> SubmitTransactionAcceptedResponse:
-        """Broadcast a signed void transaction (HTTP 202, async). Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/void", dict(params))
-
-    # ── Release ──────────────────────────────────────────────────────────
-
-    def release_prepare(self, payment_id: str, params: Optional[ReleaseRequest] = None) -> PrepareTransactionResponse:
-        """Build the unsigned release() transaction."""
-        return self._http.post(f"/payments/{{payment_id}}/release/prepare", dict(params) if params else None)
-
-    def release(self, payment_id: str, params: SubmitTransactionRequest) -> SubmitTransactionAcceptedResponse:
-        """Broadcast a signed release transaction (HTTP 202, async)."""
-        return self._http.post(f"/payments/{{payment_id}}/release", dict(params))
-
-    # ── Refund (EIP-3009) ────────────────────────────────────────────────
-
-    def refund_prepare(self, payment_id: str, amount: str, *, v: Optional[int] = None, r: Optional[str] = None, s: Optional[str] = None) -> PrepareTransactionResponse:
-        """Two-phase EIP-3009 refund flow.
-
-        Phase 1 — pass only amount: returns a signing payload.
-        Phase 2 — pass amount + v, r, s: returns unsigned refund transaction.
-        """
-        params: Dict[str, Any] = {{"amount": amount}}
-        if v is not None:
-            params["v"] = v
-        if r is not None:
-            params["r"] = r
-        if s is not None:
-            params["s"] = s
-        return self._http.post(f"/payments/{{payment_id}}/refund/prepare", params)
-
-    def refund(self, payment_id: str, params: SubmitTransactionRequest) -> SubmitTransactionAcceptedResponse:
-        """Broadcast a signed refund transaction (HTTP 202, async). Called by the payee."""
-        return self._http.post(f"/payments/{{payment_id}}/refund", dict(params))
+from __future__ import annotations
 '''
-    output_path.write_text(content)
-    print(f"Generated {output_path}")
+
+#: The schemas a merchant or a buyer can meet. The operator's (/admin) are left out. A schema
+#: these refer to must be listed too: the run fails otherwise.
+SCHEMAS = [
+    "WebhookTopic", "RefundReason", "DisputeOpenReason", "DisputeCloseReason",
+    "DisputeSystemCloseReason", "Health", "Nonce", "Session", "ChainContract",
+    "BlockchainSettlement", "Blockchain", "Token", "Wallet", "WalletTokenHolding",
+    "WalletWithTokens", "PaymentMethodWallet", "BalancePayout", "AssetBalance", "BalanceError",
+    "ChainBalance", "WalletBalances", "PaymentWindows", "EmailNotificationOptions", "Account",
+    "Transaction", "Payment", "PaymentDetail", "Dispute", "PayoutDestination", "PayoutReserves",
+    "Payout", "PayoutEvent", "Event", "Webhook", "WebhookWithSecret", "WebhookTestResult",
+    "EventCallback",
+]  # fmt: skip
+
+#: Enums written inline in the spec that are worth a name: {alias: (schema, property)}.
+NAMED_ENUMS = {
+    "PaymentStatus": ("Payment", "status"),
+    "PaymentMode": ("Payment", "mode"),
+    "StoredTransactionOperation": ("Transaction", "operation"),
+    "TransactionStatus": ("Transaction", "status"),
+    "DisputeStatus": ("Dispute", "status"),
+    "EmailNotificationTopic": ("Account", "email_notifications"),
+    "PayoutDestinationStatus": ("PayoutDestination", "status"),
+    "PayoutPurpose": ("Payout", "purpose"),
+    "PayoutStatus": ("Payout", "status"),
+    "PayoutEventAction": ("PayoutEvent", "action"),
+    "EventCallbackStatus": ("EventCallback", "status"),
+    "CircuitState": ("Webhook", "circuit_state"),
+}
+
+#: Properties whose type the spec does not say.
+OVERRIDES = {("PaymentDetail", "signing_payload"): "SigningPayload | None"}
+
+#: Properties the gateway sends and the spec does not list: {schema: {property: (type, doc)}}.
+MISSING = {
+    "Transaction": {
+        "signing_payload": (
+            "SigningPayload | None",
+            "Refund prepare, phase 1 only: the authorization the payee must sign.",
+        )
+    }
+}
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+def literal(values: list[Any]) -> str:
+    return "Literal[" + ", ".join(json.dumps(v) for v in values if v is not None) + "]"
+
+
+class Types:
+    def __init__(self, schemas: dict[str, Any]) -> None:
+        self.schemas = schemas
+        self.nested: list[str] = []
+        self.enums: dict[tuple[Any, ...], str] = {}
+
+    def annotation(self, owner: str, name: str, schema: dict[str, Any]) -> str:
+        if (owner, name) in OVERRIDES:
+            return OVERRIDES[owner, name]
+        base, nullable = self._base(owner, name, schema)
+        return f"{base} | None" if nullable and base != "Any" else base
+
+    def _base(self, owner: str, name: str, schema: dict[str, Any]) -> tuple[str, bool]:
+        nullable = schema.get("nullable") is True
+        if "$ref" in schema:
+            target = schema["$ref"].rsplit("/", 1)[-1]
+            if target not in SCHEMAS:
+                raise SystemExit(f"{owner}.{name} refers to {target}: add it to SCHEMAS")
+            return target, nullable or self.schemas[target].get("nullable") is True
+        for union in ("oneOf", "anyOf"):
+            if union in schema:
+                options = [s for s in schema[union] if s.get("type") != "null"]
+                parts = [self._base(owner, name, s) for s in options]
+                nullable = nullable or len(options) != len(schema[union])
+                return " | ".join(p[0] for p in parts), nullable or any(p[1] for p in parts)
+        if "allOf" in schema and len(schema["allOf"]) == 1:
+            base, inner = self._base(owner, name, schema["allOf"][0])
+            return base, inner or nullable
+        kind = schema.get("type")
+        if isinstance(kind, list):
+            nullable = nullable or "null" in kind
+            kinds = [k for k in kind if k != "null"]
+            if len(kinds) != 1:
+                raise SystemExit(f"{owner}.{name}: a union of several types is not handled")
+            kind = kinds[0]
+        if "enum" in schema:
+            values = tuple(v for v in schema["enum"] if v is not None)
+            return self.enums.get(values) or literal(list(values)), nullable
+        if kind == "array":
+            item = self.annotation(owner, name, schema.get("items", {}))
+            return f"list[{item}]", nullable
+        if kind == "object" or "properties" in schema:
+            if "properties" not in schema:
+                return "dict[str, Any]", nullable
+            cls = owner + "".join(p.title() for p in name.split("_"))
+            self.nested.append(self.typed_dict(cls, "TypedDict", schema))
+            return cls, nullable
+        simple = {"string": "str", "integer": "int", "number": "float", "boolean": "bool"}
+        return simple.get(str(kind), "Any"), nullable
+
+    def typed_dict(self, name: str, base: str, schema: dict[str, Any]) -> str:
+        required = set(schema.get("required", []))
+        lines = [f"class {name}({base}, total=False):"]
+        lines += docstring(schema.get("description"), name)
+        for prop, spec in schema.get("properties", {}).items():
+            note = self.annotation(name, prop, spec)
+            field = f"Required[{note}]" if prop in required else note
+            lines.append(f"    {prop}: {field}")
+            lines += docstring(spec.get("description"), None)
+        for prop, (note, doc) in MISSING.get(name, {}).items():
+            if prop in schema.get("properties", {}):
+                raise SystemExit(f"{name}.{prop} is in the spec now: drop it from MISSING")
+            lines += [f"    {prop}: {note}", *docstring(doc, None)]
+        return "\n".join(lines)
+
+    def schema(self, name: str) -> str:
+        schema = self.schemas[name]
+        if "enum" in schema:
+            doc = "\n".join(docstring(schema.get("description"), None))
+            return f"{name} = {literal(schema['enum'])}\n" + textwrap.dedent(doc)
+        base = "TypedDict"
+        if "allOf" in schema:
+            ref, own = schema["allOf"]
+            base = ref["$ref"].rsplit("/", 1)[-1]
+            schema = own
+        self.nested = []
+        body = self.typed_dict(name, base, schema)
+        return "\n\n\n".join([*self.nested, body])
+
+
+def docstring(text: str | None, fallback: str | None) -> list[str]:
+    """A description as an indented string literal, or nothing."""
+    if not text:
+        return []
+    text = text.replace("\\", "\\\\").replace('"""', "'''").strip()
+    blocks = []
+    for block in re.split(r"\n\s*\n", text):
+        if block.lstrip().startswith("- "):
+            blocks.append("\n".join(wrap(line, "      ") for line in block.splitlines()))
+        else:
+            blocks.append(wrap(" ".join(block.split()), "    "))
+    body = "\n\n".join(blocks).strip()
+    if body.endswith('"'):
+        body += " "
+    quotes = '"""'
+    if "\n" not in body and len(body) + 10 <= 100:
+        return [f"    {quotes}{body}{quotes}", *([""] if fallback else [])]
+    return [f"    {quotes}{body}", f"    {quotes}", *([""] if fallback else [])]
+
+
+def wrap(text: str, hanging: str) -> str:
+    return textwrap.fill(
+        text, 96, initial_indent="    ", subsequent_indent=hanging,
+        break_long_words=False, break_on_hyphens=False,
+    )  # fmt: skip
+
+
+def types_module(schemas: dict[str, Any]) -> str:
+    types = Types(schemas)
+    aliases = []
+    for alias, (owner, prop) in NAMED_ENUMS.items():
+        spec = schemas[owner]["properties"][prop]
+        spec = spec.get("items", spec)
+        values = tuple(v for v in spec["enum"] if v is not None)
+        types.enums.setdefault(values, alias)
+        aliases.append(f"{alias} = {literal(list(values))}")
+    body = [types.schema(name) for name in SCHEMAS]
+    head = HEADER.format(
+        doc="Response types, as the gateway's OpenAPI describes them.\n\n"
+        "TypedDicts: at runtime every value is the plain dict that arrived."
+    )
+    imports = (
+        "\nfrom typing import Any, Literal, Required, TypedDict\n\n"
+        "from .requests import SigningPayload\n"
+    )
+    return head + imports + "\n" + "\n".join(aliases) + "\n\n" + "\n\n\n".join(body) + "\n"
+
+
+def reasons_module(schemas: dict[str, Any]) -> str:
+    out = HEADER.format(
+        doc="The dispute-reason dictionary: code, description and on-chain bytes32."
+    )
+    out += REASONS_HEAD
+    for const, name, doc in (
+        ("DISPUTE_OPEN_REASONS", "DisputeOpenReason", "Reasons a payer may open a dispute with."),
+        ("DISPUTE_CLOSE_REASONS", "DisputeCloseReason", "Reasons a payer may close one with."),
+        (
+            "DISPUTE_SYSTEM_CLOSE_REASONS",
+            "DisputeSystemCloseReason",
+            "Recorded by the protocol itself (a full refund). Never sent.",
+        ),
+    ):
+        spec = schemas[name]
+        rows = list(
+            zip(spec["enum"], spec["x-enum-descriptions"], spec["x-enum-bytes32"], strict=True)
+        )
+        out += f"\n{const} = (\n"
+        for code, description, word in rows:
+            digest = keccak.new(digest_bits=256, data=f"rail0.dispute.{code}".encode()).hexdigest()
+            if word != f"0x{digest}":
+                raise SystemExit(f"{name}.{code}: its bytes32 is not the hash of the code")
+            out += (
+                f"    DisputeReason(\n        {json.dumps(code)},\n"
+                f"        {json.dumps(description)},\n        {json.dumps(word)},\n    ),\n"
+            )
+        out += f')\n"""{doc}"""\n'
+    return out + REASONS_TAIL
+
+
+REASONS_HEAD = '''
+from typing import Literal, NamedTuple
+
+
+class DisputeReason(NamedTuple):
+    code: str
+    description: str
+    bytes32: str
+    """keccak256("rail0.dispute.<code>"), lowercase hex."""
+
+
+UNRECOGNIZED_DISPUTE_REASON = "Unrecognised reason"
+"""The gateway's description of a non-zero reason outside the dictionary."""
+
+NO_DISPUTE_REASON = "No reason given"
+"""The gateway's description of the zero bytes32."""
+'''
+
+REASONS_TAIL = '''
+
+def lookup_dispute_reason(
+    value: str | None, side: Literal["open", "close"]
+) -> DisputeReason | None:
+    """Find a reason by code or by bytes32 (hex, any case).
+
+    ``side`` is required because the two dictionaries overlap: ``other`` is in both, with another
+    description. None for the zero bytes32 and for a value outside the dictionary.
+    """
+    if not value:
+        return None
+    reasons = (
+        DISPUTE_OPEN_REASONS
+        if side == "open"
+        else DISPUTE_CLOSE_REASONS + DISPUTE_SYSTEM_CLOSE_REASONS
+    )
+    return next((r for r in reasons if value == r.code or value.lower() == r.bytes32), None)
+'''
+
 
 def main() -> None:
-    if not SCHEMA_PATH.exists():
-        print(f"ERROR: schema not found at {SCHEMA_PATH}", file=sys.stderr)
-        print("Set RAIL0_SCHEMA_PATH to override the default location.", file=sys.stderr)
-        sys.exit(1)
-
-    with SCHEMA_PATH.open() as f:
-        spec = json.load(f)
-
-    schemas: Dict[str, Any] = spec["components"]["schemas"]
-
-    RESOURCES_DIR.mkdir(parents=True, exist_ok=True)
-
-    generate_types(schemas, RESOURCES_DIR / "types.py")
-    generate_chains(RESOURCES_DIR / "chains.py")
-    generate_tokens(RESOURCES_DIR / "tokens.py")
-    generate_accounts(RESOURCES_DIR / "accounts.py")
-    generate_payments(RESOURCES_DIR / "payments.py")
-
-    print(f"Schema source: {SCHEMA_PATH}")
-    print("Done.")
+    schemas = json.loads(SPEC.read_text())["components"]["schemas"]
+    for path, text in (
+        ("rail0/resources/types.py", types_module(schemas)),
+        ("rail0/dispute_reasons.py", reasons_module(schemas)),
+    ):
+        (ROOT / path).write_text(text)
+        subprocess.run([sys.executable, "-m", "ruff", "format", "-q", ROOT / path], check=True)
+        print(f"wrote {path}")
 
 
 if __name__ == "__main__":

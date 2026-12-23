@@ -1,219 +1,272 @@
-"""Tests for EIP-712 / EIP-3009 signing utilities."""
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any
 
 import pytest
 
-try:
-    from rail0.signing import (
-        Eip3009Signature,
-        SignPaymentParams,
-        SignTransferParams,
-        TokenDomain,
-        sign_authorize,
-        sign_charge,
-        sign_transfer_with_authorization,
-        _keccak256,
-        _abi_address,
-        _abi_uint256,
-        _hex_to_bytes,
+from rail0 import (
+    RAIL0_SELECTORS,
+    RefusedToSignError,
+    address_from_private_key,
+    sign_payment,
+    sign_payout_transaction,
+    sign_receive_with_authorization,
+    sign_refund,
+    sign_signing_payload,
+    sign_transaction,
+    sign_transfer_with_authorization,
+    verify_payout_transaction,
+    verify_signing_payload,
+    verify_unsigned_transaction,
+)
+from rail0.tx_verify import canonical_operation
+
+OTHER = "0x9999999999999999999999999999999999999999"
+
+
+def amount_for(op: str) -> str | None:
+    return "0.5" if op in ("capture", "refund") else None
+
+
+# ── Same bytes as the TypeScript SDK ─────────────────────────────────
+
+
+def test_address(vectors: Any) -> None:
+    key = vectors["private_key"]
+    assert address_from_private_key(key) == vectors["address"]
+    assert address_from_private_key(key[2:]) == vectors["address"]
+    assert address_from_private_key(bytes.fromhex(key[2:])) == vectors["address"]
+
+
+@pytest.mark.parametrize("bad", ["0x1", "zz" * 32, "0x" + "0" * 64, ""])
+def test_bad_key(bad: str) -> None:
+    with pytest.raises(ValueError):
+        address_from_private_key(bad)
+
+
+@pytest.mark.parametrize("kind", ["receive", "transfer"])
+def test_authorization_signature(vectors: Any, kind: str) -> None:
+    key, payment, v = vectors["private_key"], vectors["payment"], vectors[kind]
+    assert (
+        sign_signing_payload(key, v["payload"], payment=payment).to_hex()
+        == v["signature"]
+        == sign_payment(key, {**payment, "signing_payload": v["payload"]}, amount="1").to_hex()
+        == sign_refund(
+            key, {"signing_payload": v["payload"]}, payment=payment, amount="1.00"
+        ).to_hex()
     )
-
-    HAS_SIGNING = True
-except ImportError:
-    HAS_SIGNING = False
-
-pytestmark = pytest.mark.skipif(not HAS_SIGNING, reason="coincurve/pysha3 not installed")
-
-# Deterministic test key — NOT a real key, do not use in production.
-TEST_PRIVATE_KEY = "0x4c0883a69102937d6231471b5dbb6e538eba2ef7a8a44572c79b13d1dea8c3e0"
-TEST_FROM = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
-TEST_TO = "0x6187e4DEC2e445e445E58b1B77A744A9E826E03d"
-
-PAYMENT = {
-    "payer": TEST_FROM,
-    "payee": TEST_TO,
-    "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-    "maxAmount": "100000000",
-    "authorizationExpiry": 9999999999,
-    "refundExpiry": 9999999999,
-    "feeBps": 0,
-    "feeReceiver": "0x0000000000000000000000000000000000000000",
-}
-
-if HAS_SIGNING:
-    TOKEN_DOMAIN = TokenDomain(
-        name="USD Coin",
-        version="2",
-        chain_id=8453,
-        verifying_contract="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    message = v["payload"]["message"]
+    raw = sign_receive_with_authorization if kind == "receive" else sign_transfer_with_authorization
+    signature = raw(
+        key,
+        v["payload"]["domain"],
+        from_=message["from"],
+        to=message["to"],
+        value=int(message["value"]),
+        valid_before=int(message["validBefore"]),
+        nonce=message["nonce"],
     )
-else:
-    TOKEN_DOMAIN = None  # type: ignore[assignment]
-
-NONCE = "0xaaaabbbbccccddddaaaabbbbccccddddaaaabbbbccccddddaaaabbbbccccdddd"
+    assert signature.to_hex() == v["signature"]
 
 
-# ================================================================
-#  Low-level ABI helpers
-# ================================================================
-
-
-def test_keccak256_known_value():
-    # keccak256("") = 0xc5d246...
-    result = _keccak256(b"")
-    assert result == bytes.fromhex("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")
-
-
-def test_abi_address_pads_to_32_bytes():
-    addr = "0x" + "ab" * 20
-    encoded = _abi_address(addr)
-    assert len(encoded) == 32
-    assert encoded[:12] == b"\x00" * 12
-    assert encoded[12:] == bytes.fromhex("ab" * 20)
-
-
-def test_abi_uint256_encodes_big_endian():
-    encoded = _abi_uint256(1)
-    assert len(encoded) == 32
-    assert encoded[-1] == 1
-    assert encoded[:-1] == b"\x00" * 31
-
-
-def test_abi_uint256_large_value():
-    value = 2**256 - 1
-    encoded = _abi_uint256(value)
-    assert encoded == b"\xff" * 32
-
-
-# ================================================================
-#  Signature shape
-# ================================================================
-
-
-def test_sign_transfer_with_authorization_returns_signature():
-    sig = sign_transfer_with_authorization(
-        TEST_PRIVATE_KEY,
-        TOKEN_DOMAIN,
-        SignTransferParams(
-            from_=TEST_FROM,
-            to=TEST_TO,
-            value=50_000_000,
-            valid_before=9999999999,
-            nonce=NONCE,
-        ),
+@pytest.mark.parametrize("op", list(RAIL0_SELECTORS))
+def test_transaction_signature(vectors: Any, op: str) -> None:
+    v = vectors["transactions"][op]
+    raw = sign_transaction(
+        v["unsigned"],
+        vectors["private_key"],
+        payment=vectors["payment"],
+        operation=op,
+        amount=amount_for(op),
     )
-    assert isinstance(sig, Eip3009Signature)
-    assert sig.v in (27, 28)
-    assert sig.r.startswith("0x")
-    assert sig.s.startswith("0x")
-    assert len(sig.r) == 66  # 0x + 64 hex chars
-    assert len(sig.s) == 66
+    assert raw == v["raw"]
 
 
-def test_sign_authorize_returns_signature():
-    sig = sign_authorize(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-    ))
-    assert isinstance(sig, Eip3009Signature)
-    assert sig.v in (27, 28)
-
-
-def test_sign_charge_returns_signature():
-    sig = sign_charge(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=25_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-    ))
-    assert isinstance(sig, Eip3009Signature)
-    assert sig.v in (27, 28)
-
-
-def test_sign_authorize_and_charge_produce_different_sigs_for_different_amounts():
-    sig1 = sign_authorize(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-    ))
-    sig2 = sign_authorize(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=25_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-    ))
-    # Different amounts → different digests → different signatures
-    assert (sig1.r, sig1.s) != (sig2.r, sig2.s)
-
-
-def test_sign_is_deterministic():
-    params = SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
+def test_payout_signature(vectors: Any) -> None:
+    payout = vectors["payout"]["payout"]
+    raw = sign_payout_transaction(
+        payout["unsigned_transaction"],
+        vectors["private_key"],
+        payout=payout,
+        destination={**payout, "id": payout["destination_id"]},
+        amount="11.00",
+        decimals=6,
+        max_amount="11000000",
     )
-    sig1 = sign_authorize(params)
-    sig2 = sign_authorize(params)
-    assert sig1.v == sig2.v
-    assert sig1.r == sig2.r
-    assert sig1.s == sig2.s
+    assert raw == vectors["payout"]["raw"]
 
 
-def test_accepts_bytes_private_key():
-    key_bytes = _hex_to_bytes(TEST_PRIVATE_KEY)
-    sig = sign_authorize(SignPaymentParams(
-        private_key=key_bytes,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-    ))
-    # Same result as hex key
-    sig_hex = sign_authorize(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-    ))
-    assert sig.r == sig_hex.r
-    assert sig.s == sig_hex.s
-    assert sig.v == sig_hex.v
+def test_selectors() -> None:
+    # Read off RAIL0.sol's compiled ABI.
+    assert RAIL0_SELECTORS == {
+        "authorize": "c36c951c",
+        "charge": "1eddc5e5",
+        "capture": "11bf1806",
+        "void": "69438554",
+        "release": "955b0ee2",
+        "refund": "e8ed339d",
+        "dispute": "eebaa720",
+        "close_dispute": "6e6923ab",
+    }
 
 
-def test_valid_before_defaults_to_authorization_expiry():
-    sig_default = sign_authorize(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-        # valid_before not set → defaults to payment["authorizationExpiry"]
-    ))
-    sig_explicit = sign_authorize(SignPaymentParams(
-        private_key=TEST_PRIVATE_KEY,
-        payment=PAYMENT,
-        amount=50_000_000,
-        nonce=NONCE,
-        contract_address=TEST_TO,
-        token_domain=TOKEN_DOMAIN,
-        valid_before=PAYMENT["authorizationExpiry"],
-    ))
-    assert sig_default.r == sig_explicit.r
-    assert sig_default.s == sig_explicit.s
+def test_operation_spellings() -> None:
+    for name in ("closeDispute", "close dispute", "close-dispute", "close_dispute"):
+        assert canonical_operation(name) == "close_dispute"
+
+
+# ── What is refused ──────────────────────────────────────────────────
+
+
+def tx_with(vectors: Any, op: str, **changes: Any) -> str:
+    tx = json.loads(vectors["transactions"][op]["unsigned"])
+    tx.update(changes)
+    return json.dumps(tx)
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"value": 1}, "attaches native currency"),
+        ({"value": "0x1"}, "attaches native currency"),
+        ({"value": False}, "attaches native currency"),
+        ({"chain_id": 1}, "targets chain 1"),
+        ({"chain_id": None}, "targets chain None"),
+        ({"from": OTHER}, "but the signing key is"),
+        ({"to": None}, "deploys a contract"),
+        ({"to": ""}, "deploys a contract"),
+        ({"to": "0x12"}, "is not an address"),
+        ({"to": OTHER}, "this payment's RAIL0 contract is"),
+        ({"data": None}, "too short to carry a function selector"),
+        ({"data": "0x095ea7b3" + "0" * 128}, "the call is selector 0x095ea7b3"),
+    ],
+)
+def test_refused_transaction(vectors: Any, changes: Any, message: str) -> None:
+    with pytest.raises(RefusedToSignError, match="refusing to sign: .*" + message):
+        sign_transaction(
+            tx_with(vectors, "void", **changes),
+            vectors["private_key"],
+            payment=vectors["payment"],
+            operation="void",
+        )
+
+
+def check(vectors: Any, prepared: str, **kw: Any) -> None:
+    kw = {"payment": vectors["payment"], **kw}
+    verify_unsigned_transaction(vectors["transactions"][prepared]["unsigned"], **kw)
+
+
+def test_refused_operation_and_amount(vectors: Any) -> None:
+    with pytest.raises(RefusedToSignError, match=r"the call is capture\(\) but you asked to void"):
+        check(vectors, "capture", operation="void")
+    with pytest.raises(RefusedToSignError, match="without the amount you asked for"):
+        check(vectors, "capture", operation="capture")
+    with pytest.raises(
+        RefusedToSignError, match="capture 500000 base units but you asked for 400000"
+    ):
+        check(vectors, "capture", operation="capture", amount="0.4")
+    with pytest.raises(RefusedToSignError, match="8 decimal places"):
+        check(vectors, "capture", operation="capture", amount="0.50000000")
+    with pytest.raises(RefusedToSignError, match="no known RAIL0 function"):
+        check(vectors, "void", operation="approve")
+
+
+def test_refused_when_the_payment_cannot_be_compared(vectors: Any) -> None:
+    payment = vectors["payment"]
+    with pytest.raises(RefusedToSignError, match="without the payment's rail0_contract"):
+        check(vectors, "void", operation="void", payment={**payment, "rail0_contract": None})
+    with pytest.raises(RefusedToSignError, match="decimals are unknown"):
+        check(
+            vectors,
+            "refund",
+            operation="refund",
+            amount="0.5",
+            payment={**payment, "decimals": None},
+        )
+    with pytest.raises(RefusedToSignError, match="acts on payment"):
+        check(vectors, "void", operation="void", payment={**payment, "rail0_id": "0x" + "ee" * 32})
+
+
+def test_not_json(vectors: Any) -> None:
+    for bad, message in (
+        ("{", "not valid JSON"),
+        ("[]", "not an object"),
+        (None, "no unsigned transaction"),
+    ):
+        with pytest.raises(RefusedToSignError, match=message):
+            verify_unsigned_transaction(bad, payment=vectors["payment"], operation="void")
+
+
+@pytest.mark.parametrize(
+    ("where", "value", "message"),
+    [
+        (("primaryType",), "Permit", "is not an EIP-3009"),
+        (("types", "Extra"), [], "which an EIP-3009 authorization does not use"),
+        (("types", "ReceiveWithAuthorization", 0, "name"), "to", "not exactly the EIP-3009 struct"),
+        (("types", "EIP712Domain", 0, "type"), "bytes", "not exactly the token's domain"),
+        (("message", "from"), OTHER, "but the signing key is"),
+        (("message", "to"), OTHER, "this payment's RAIL0 contract"),
+        (("message", "value"), "1000001", "for 1000001 base units but you asked for 1000000"),
+        (("message", "value"), None, "base units but you asked for"),
+        (("domain", "chainId"), 1, "scoped to chain 1"),
+        (("domain", "verifyingContract"), OTHER, "against token"),
+        (("domain",), None, "no domain or message"),
+    ],
+)
+def test_refused_payload(vectors: Any, where: tuple[Any, ...], value: Any, message: str) -> None:
+    payload = copy.deepcopy(vectors["receive"]["payload"])
+    target = payload
+    for step in where[:-1]:
+        target = target[step]
+    target[where[-1]] = value
+    with pytest.raises(RefusedToSignError, match=message):
+        sign_signing_payload(vectors["private_key"], payload, payment=vectors["payment"])
+
+
+def test_refused_payload_expectation(vectors: Any) -> None:
+    payload, payment = vectors["receive"]["payload"], vectors["payment"]
+    with pytest.raises(RefusedToSignError, match="no signing payload"):
+        verify_signing_payload(None, payment=payment)
+    with pytest.raises(RefusedToSignError, match="you asked for 500000"):
+        verify_signing_payload(payload, payment=payment, amount="0.5")
+    for field in ("chain_id", "token", "rail0_contract", "amount"):
+        with pytest.raises(RefusedToSignError, match="cannot check"):
+            verify_signing_payload(payload, payment={**payment, field: None})
+
+
+@pytest.mark.parametrize(
+    ("tx", "expected", "message"),
+    [
+        ({"value": 1}, {}, "attaches native currency"),
+        ({"chain_id": 1}, {}, "targets chain 1"),
+        ({"to": OTHER}, {}, "this payout's token is"),
+        ({"data": "0x095ea7b3" + "0" * 128}, {}, r"not transfer\(address,uint256\)"),
+        ({"data": "0xa9059cbb" + "0" * 64}, {}, "too short for a transfer"),
+        ({"data": "0xa9059cbb" + "0" * 130}, {}, "after the transfer's arguments"),
+        ({"data": "0xa9059cbb" + "f" * 128}, {}, "left-padded"),
+        ({"data": "0xa9059cbb" + "0" * 128}, {}, "but the payout's destination is"),
+        ({}, {"amount": "10"}, "requires|unknown|you asked for"),
+        ({}, {"amount": "10", "decimals": 6}, "you asked for 10000000"),
+        ({}, {"max_amount": "10999999"}, "more than the 10999999 allowed"),
+        ({}, {"max_amount": "11.0"}, "is not base units"),
+        ({}, {"destination": {"address": OTHER}}, "address is " + OTHER),
+        ({}, {"destination": {"id": "d2"}}, "not d2"),
+        ({}, {"destination": {"chain_id": None}}, "destination is on chain None"),
+        ({}, {"destination": {"token": OTHER}}, "the destination takes"),
+    ],
+)
+def test_refused_payout(vectors: Any, tx: Any, expected: Any, message: str) -> None:
+    payout = vectors["payout"]["payout"]
+    unsigned = json.dumps({**json.loads(payout["unsigned_transaction"]), **tx})
+    if "destination" in expected:
+        base = {k: payout[k] for k in ("chain_id", "token", "address")}
+        expected = {"destination": {**base, **expected["destination"]}}
+    with pytest.raises(RefusedToSignError, match=message):
+        sign_payout_transaction(unsigned, vectors["private_key"], payout=payout, **expected)
+
+
+def test_a_signed_payout_has_nothing_to_sign(vectors: Any) -> None:
+    with pytest.raises(RefusedToSignError, match="no unsigned transaction"):
+        verify_payout_transaction(None, payout=vectors["payout"]["payout"])

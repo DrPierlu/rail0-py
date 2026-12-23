@@ -1,44 +1,35 @@
-"""Refund a previously captured payment.
+"""Refund, all or in part, in two phases: sign an authorization, then the transaction.
 
-After capture, the merchant holds the funds in their wallet.
-The merchant can refund them before refundExpiry.
-
-On-chain flow:
-  merchant → refund()   funds move merchant → buyer
+python examples/03_refund.py <payment id> <amount>
 """
 
-import time
+import sys
 
-from rail0 import Rail0ApiError, Rail0Client
+from rail0 import Rail0Client, sign_refund, sign_transaction
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+# Public Hardhat test key. Never put a real key in the code.
+MERCHANT_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 
-PAYMENT_ID = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+payment_id, amount = sys.argv[1:]
 
-now = int(time.time())
+with Rail0Client("https://api.rail0.xyz") as merchant:
+    merchant.auth.login(MERCHANT_KEY, "api.rail0.xyz")
+    payment = merchant.payments.get(payment_id)
 
-payment = {
-    "payer": "0xBuyerAddress000000000000000000000000000000",
-    "payee": "0xMerchantAddress0000000000000000000000000000",
-    "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-    "maxAmount": "100000000",
-    "authorizationExpiry": now + 60 * 60 * 24,
-    "refundExpiry": now + 60 * 60 * 24 * 7,
-    "feeBps": 50,
-    "feeReceiver": "0xFeeReceiverAddress000000000000000000000000",
-}
+    # 1. The authorization that lets RAIL0 take the refund from the merchant's wallet.
+    phase1 = merchant.payments.refund_prepare(payment_id, {"amount": amount})
+    signature = sign_refund(MERCHANT_KEY, phase1, payment=payment, amount=amount)
 
-# Check current state before refunding
-state = client.payments.get(PAYMENT_ID)
-print(f"Refundable: {state['state']['refundableAmount']}")
-
-try:
-    refund_tx = client.payments.refund(PAYMENT_ID, {
-        "payment": payment,
-        "amount": "50000000",  # full refund of 50 USDC
-    })
-    print(f"Refunded: {refund_tx['transactionHash']} — status: {refund_tx['status']}")
-except Rail0ApiError as err:
-    # Common errors: RefundExpired, InvalidRefundAmount, PaymentMismatch
-    print(f"Refund failed [{err.error}]: {err}")
-    raise
+    # 2. The transaction. The reason and the note are stored by this call.
+    phase2 = merchant.payments.refund_prepare(
+        payment_id,
+        {"amount": amount, "signature": signature.to_hex(), "reason": "returned"},
+    )
+    raw = sign_transaction(
+        phase2["unsigned_transaction"],
+        MERCHANT_KEY,
+        payment=payment,
+        operation="refund",
+        amount=amount,
+    )
+    print(merchant.payments.refund(payment_id, {"signed_transaction": raw})["status"])
