@@ -1,0 +1,64 @@
+# Lint, type-check, test and build on every push and pull request.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # release.yml calls this as its gate, on the exact commit it is about to publish.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Commit to check (default: the commit of the triggering event)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"] # what pyproject.toml declares
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }} # empty outside workflow_call: the event's own commit
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - run: pip install -e ".[dev]" build twine
+
+      - name: Lint (ruff)
+        run: ruff check . && ruff format --check .
+
+      - name: Type-check (mypy)
+        run: mypy rail0 tests
+
+      - name: Test (pytest)
+        run: pytest -q
+
+      # What release.yml uploads: a package that cannot build, or whose README PyPI would
+      # refuse, must fail here and not in the publish job.
+      - name: Build
+        run: python -m build && twine check --strict dist/*
+
+  # bin/release-prepare opens every release pull request; its test drives it against a
+  # throwaway repository (no network, no GitHub), refusals and full runs included.
+  release-prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - run: bin/release-prepare-test
+
+# NOTE: rail0/resources/types.py is generated from the gateway's openapi.json, which lives in a
+# private repository, so its staleness cannot be checked from here.
