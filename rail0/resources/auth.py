@@ -1,193 +1,149 @@
-"""SIWE (EIP-4361) authentication resource for the RAIL0 SDK."""
+"""Sign-In with Ethereum (EIP-4361)."""
 
 from __future__ import annotations
 
 import datetime
-import hashlib
-from typing import Any, Dict
-
-import coincurve
+from typing import TypedDict, cast
 
 from ..core.http import HttpClient
+from ..crypto import PrivateKey, address_from_private_key, personal_sign
+from .types import Nonce, Session
+
+# One statement per purpose, and the gateway binds each to its own endpoint: a login proof, which
+# is handed out at every sign-in, cannot be replayed to register a wallet or to end the sessions.
+LOGIN_STATEMENT = "Sign in to RAIL0"
+WALLET_LINK_STATEMENT = "Add this wallet to your RAIL0 account"
+REVOKE_ALL_STATEMENT = "Sign out of RAIL0 everywhere"
 
 
-# ================================================================
-#  Crypto helpers
-# ================================================================
-
-def _keccak256(data: bytes) -> bytes:
-    """Return the Keccak-256 digest of *data*."""
-    from Crypto.Hash import keccak  # type: ignore[import-untyped]
-
-    k = keccak.new(digest_bits=256)
-    k.update(data)
-    return k.digest()
+class SiweProof(TypedDict):
+    message: str
+    signature: str
 
 
-def private_key_to_address(private_key_hex: str) -> str:
-    """Derive the EIP-55 checksummed Ethereum address from a hex private key.
-
-    Args:
-        private_key_hex: 32-byte private key as a hex string (with or without 0x prefix).
-
-    Returns:
-        EIP-55 checksummed address string, e.g. ``"0xAb5801a7D398351b8bE11C439e05C5B3259aeC9B"``.
-    """
-    key_bytes = bytes.fromhex(private_key_hex.removeprefix("0x"))
-    priv = coincurve.PrivateKey(key_bytes)
-    # Uncompressed pubkey: 0x04 || X(32) || Y(32)
-    pub_bytes = priv.public_key.format(compressed=False)  # 65 bytes
-    addr_hash = _keccak256(pub_bytes[1:])  # hash of X||Y
-    addr_bytes = addr_hash[12:]  # last 20 bytes
-    return _checksum_address(addr_bytes)
+class LogoutResult(TypedDict):
+    revoked: bool
 
 
-def _checksum_address(addr_bytes: bytes) -> str:
-    """Apply EIP-55 checksum encoding to 20 raw address bytes."""
-    lower = addr_bytes.hex()  # 40 hex chars, lowercase
-    hash_bytes = _keccak256(lower.encode())
-    out: list[str] = []
-    for i, c in enumerate(lower):
-        nibble = hash_bytes[i // 2] >> (4 if i % 2 == 0 else 0) & 0xF
-        out.append(c.upper() if c.isalpha() and nibble >= 8 else c)
-    return "0x" + "".join(out)
+class RevokeAllResult(TypedDict):
+    revoked_all: bool
+    cutoff_at: str
 
 
-def personal_sign(private_key_hex: str, message: str) -> str:
-    """Sign *message* with EIP-191 personal_sign and return a 0x-prefixed 65-byte hex signature.
-
-    The signature bytes are ordered as ``r(32) || s(32) || v(1)`` where ``v ∈ {27, 28}``.
+def build_siwe_message(
+    *,
+    domain: str,
+    address: str,
+    uri: str,
+    chain_id: int,
+    nonce: str,
+    statement: str = "",
+    issued_at: str | None = None,
+) -> str:
+    """Build the EIP-4361 text exactly as the gateway parses it.
 
     Args:
-        private_key_hex: 32-byte private key as a hex string (with or without 0x prefix).
-        message: The plaintext message to sign (UTF-8).
+        domain: host only, without port or scheme.
+        address: EIP-55 checksummed: strict verifiers refuse a lowercase one.
+        uri: its host must be ``domain``.
+        chain_id: 1, or a chain the gateway has active.
+        nonce: from ``auth.get_nonce``.
+        statement: one line shown to the user. Without it, two blank lines precede ``URI:``.
+        issued_at: ISO-8601, now by default.
     """
-    msg_bytes = message.encode("utf-8")
-    prefix = f"\x19Ethereum Signed Message:\n{len(msg_bytes)}".encode()
-    digest = _keccak256(prefix + msg_bytes)
+    if issued_at is None:
+        now = datetime.datetime.now(datetime.UTC)
+        issued_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return "\n".join(
+        [
+            f"{domain} wants you to sign in with your Ethereum account:",
+            address,
+            f"\n{statement}\n" if statement else "\n",
+            f"URI: {uri}",
+            "Version: 1",
+            f"Chain ID: {chain_id}",
+            f"Nonce: {nonce}",
+            f"Issued At: {issued_at}",
+        ]
+    )
 
-    key_bytes = bytes.fromhex(private_key_hex.removeprefix("0x"))
-    priv = coincurve.PrivateKey(key_bytes)
-    # coincurve returns 65 bytes: v(1) || r(32) || s(32) with v ∈ {0,1}
-    raw_sig = priv.sign_recoverable(digest, hasher=None)  # hasher=None → pre-hashed
-    v = raw_sig[64] + 27  # normalise to Ethereum convention {27,28}
-    sig = raw_sig[:64] + bytes([v])
-    return "0x" + sig.hex()
-
-
-# ================================================================
-#  EIP-4361 message builder
-# ================================================================
-
-def _build_siwe_message(domain: str, address: str, nonce: str) -> str:
-    """Build a minimal EIP-4361 (SIWE) message string.
-
-    The format is specified at https://eips.ethereum.org/EIPS/eip-4361.
-
-    Args:
-        domain: RFC 3986 authority of the requesting resource (e.g. ``"api.rail0.xyz"``).
-        address: EIP-55 checksummed Ethereum address of the signer.
-        nonce: Single-use random nonce from the server.
-
-    Returns:
-        The complete EIP-4361 message string, ready to be signed.
-    """
-    now = datetime.datetime.now(datetime.timezone.utc)
-    issued_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    uri = f"https://{domain}"
-    lines = [
-        f"{domain} wants you to sign in with your Ethereum account:",
-        address,
-        "",
-        "Sign in to RAIL0",
-        "",
-        f"URI: {uri}",
-        "Version: 1",
-        "Chain ID: 1",
-        f"Nonce: {nonce}",
-        f"Issued At: {issued_at}",
-    ]
-    return "\n".join(lines)
-
-
-# ================================================================
-#  Response types (plain dicts; no extra dep required)
-# ================================================================
-
-NonceResponse = Dict[str, Any]
-"""Dict with keys ``nonce`` (str) and ``expires_at`` (str)."""
-
-AuthResponse = Dict[str, Any]
-"""Dict with keys ``token``, ``address``, ``account_id``, ``expires_at``."""
-
-
-# ================================================================
-#  AuthResource
-# ================================================================
 
 class AuthResource:
-    """SIWE authentication operations.
-
-    Typical usage::
-
-        resp = client.auth.login(private_key_hex="0xdeadbeef...", domain="api.rail0.xyz")
-        # resp["token"] is the JWT for subsequent requests
-    """
-
     def __init__(self, http: HttpClient) -> None:
         self._http = http
 
-    # ------------------------------------------------------------------
-    # Low-level API wrappers
-    # ------------------------------------------------------------------
+    def get_nonce(self) -> Nonce:
+        """POST /auth/nonces: a single-use nonce."""
+        return cast(Nonce, self._http.post("/auth/nonces", {}))
 
-    def get_nonce(self) -> NonceResponse:
-        """Fetch a single-use SIWE nonce from the API.
+    def verify(self, message: str, signature: str) -> Session:
+        """POST /auth: exchange a signed message for a session.
 
-        Returns:
-            A dict with ``nonce`` (str) and ``expires_at`` (ISO-8601 str).
+        The token is also installed on this client, so every later call is authenticated. A
+        server that relays a user's sign-in then carries that user's session: use a client per
+        sign-in there. A failed verify leaves the current token untouched.
+
+        ``account_id`` is None when the wallet belongs to no account (a buyer).
         """
-        return self._http.post("/nonces", {})  # type: ignore[return-value]
+        session = cast(
+            Session, self._http.post("/auth", {"message": message, "signature": signature})
+        )
+        self._http.set_auth_token(session["token"])
+        return session
 
-    def verify(self, message: str, signature: str) -> AuthResponse:
-        """Submit a signed SIWE message to the API and obtain a JWT.
+    def login(self, private_key: PrivateKey, domain: str, chain_id: int = 1) -> Session:
+        """Nonce, message, signature and ``verify`` in one call.
 
         Args:
-            message: The EIP-4361 message string that was signed.
-            signature: 0x-prefixed 65-byte hex signature (EIP-191 personal_sign).
-
-        Returns:
-            A dict with ``token``, ``address``, ``account_id``, and ``expires_at``.
+            private_key: the wallet's key.
+            domain: the gateway's host, e.g. ``"api.rail0.xyz"``.
+            chain_id: 1, or a chain the gateway has active (422 ``siwe_chain_mismatch``).
         """
-        return self._http.post("/auth", {"message": message, "signature": signature})  # type: ignore[return-value]
+        proof = self._sign_proof(private_key, domain, chain_id, LOGIN_STATEMENT)
+        return self.verify(proof["message"], proof["signature"])
 
-    # ------------------------------------------------------------------
-    # High-level helper
-    # ------------------------------------------------------------------
+    def prove_address(self, private_key: PrivateKey, domain: str, chain_id: int = 1) -> SiweProof:
+        """The proof ``wallets.create`` takes, signed with the key OF THE WALLET BEING ADDED.
 
-    def login(self, private_key_hex: str, domain: str) -> AuthResponse:
-        """Perform the full SIWE authentication flow in one call.
-
-        Steps:
-
-        1. ``POST /nonces`` — obtain a fresh nonce.
-        2. Build an EIP-4361 message for *domain* and the address derived from *private_key_hex*.
-        3. Sign the message with EIP-191 personal_sign using *private_key_hex*.
-        4. ``POST /auth`` — verify the signature and return a JWT.
-
-        Args:
-            private_key_hex: 32-byte Ethereum private key, hex-encoded (with or without ``0x``).
-            domain: Hostname of the API server, e.g. ``"api.rail0.xyz"``.  Used both as the
-                SIWE domain and to build the ``URI`` field.
-
-        Returns:
-            A dict with ``token``, ``address``, ``account_id``, and ``expires_at``.
+        It does not sign this client in.
         """
-        nonce_resp: NonceResponse = self.get_nonce()
-        nonce: str = nonce_resp["nonce"]
+        return self._sign_proof(private_key, domain, chain_id, WALLET_LINK_STATEMENT)
 
-        address = private_key_to_address(private_key_hex)
-        message = _build_siwe_message(domain, address, nonce)
-        signature = personal_sign(private_key_hex, message)
+    def logout(self) -> LogoutResult:
+        """POST /auth/logout: end the session of the token this client carries.
 
-        return self.verify(message, signature)
+        ``revoked: False`` means that the token is STILL USABLE until it expires.
+        """
+        return cast(LogoutResult, self._http.post("/auth/logout", {}))
+
+    def revoke(self, token: str) -> None:
+        """POST /auth/revoke (RFC 7009): revoke a token you hold, whoever's client carries it.
+
+        No session is needed. An expired or foreign token is accepted too, so the answer does
+        not tell which tokens are live. On 503 ``token_store_unavailable`` the token is still
+        usable: retry.
+        """
+        self._http.post("/auth/revoke", {"token": token})
+
+    def revoke_all(
+        self, private_key: PrivateKey, domain: str, chain_id: int = 1
+    ) -> RevokeAllResult:
+        """POST /auth/revoke_all: end EVERY session of an address, this client's included.
+
+        For a key you no longer trust. It takes a fresh proof of the address, not a session.
+        """
+        proof = self._sign_proof(private_key, domain, chain_id, REVOKE_ALL_STATEMENT)
+        return cast(RevokeAllResult, self._http.post("/auth/revoke_all", proof))
+
+    def _sign_proof(
+        self, private_key: PrivateKey, domain: str, chain_id: int, statement: str
+    ) -> SiweProof:
+        message = build_siwe_message(
+            domain=domain.split(":")[0],  # the gateway matches the host alone
+            address=address_from_private_key(private_key),
+            uri=f"http://{domain}",
+            chain_id=chain_id,
+            nonce=self.get_nonce()["nonce"],
+            statement=statement,
+        )
+        return {"message": message, "signature": personal_sign(private_key, message)}

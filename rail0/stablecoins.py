@@ -1,14 +1,12 @@
 """Stablecoin addresses and capabilities for supported EVM networks.
 
-eip3009 — transferWithAuthorization (Circle / USDC standard).
-eip2612 — permit (ERC-20 extension).
-bridged  — token is a bridge-wrapped variant and may not support either extension.
+A convenience table, not the gateway's catalogue: ``client.tokens.list()`` says what a payment
+can use. Testnet lists are the tokens the RAIL0 deployment there accepts.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -19,16 +17,15 @@ class StablecoinInfo:
     """Checksummed contract address."""
 
     decimals: int
-    """Number of decimal places (typically 6 for USDC/USDT, 18 for DAI)."""
 
     eip3009: bool
-    """Supports transferWithAuthorization (EIP-3009 / Circle standard). Required by RAIL0."""
+    """Supports transferWithAuthorization (EIP-3009). Required by RAIL0."""
 
     eip2612: bool
-    """Supports permit (EIP-2612). Not used by RAIL0 but useful for other integrations."""
+    """Supports permit (EIP-2612). Not used by RAIL0."""
 
-    bridged: Optional[bool] = field(default=None)
-    """Token is a bridge-wrapped variant and may not support either auth extension."""
+    bridged: bool = False
+    """A bridge-wrapped variant, which may support neither extension."""
 
 
 @dataclass(frozen=True)
@@ -234,33 +231,70 @@ stablecoins: dict[str, ChainStablecoins] = {
             ),
         },
     ),
+    "arc-testnet": ChainStablecoins(
+        chain_id=5042002,
+        tokens={
+            "USDC": StablecoinInfo(
+                address="0x3600000000000000000000000000000000000000",
+                decimals=6,
+                eip3009=True,
+                eip2612=True,
+            ),
+            "EURC": StablecoinInfo(
+                address="0x89B50855Aa3bE2F677cD6303Cec089B5F319D72a",
+                decimals=6,
+                eip3009=True,
+                eip2612=True,
+            ),
+        },
+    ),
+    "celo-sepolia": ChainStablecoins(
+        chain_id=11142220,
+        tokens={
+            "USDC": StablecoinInfo(
+                address="0x01C5C0122039549AD1493B8220cABEdD739BC44E",
+                decimals=6,
+                eip3009=True,
+                eip2612=True,
+            ),
+            "USD₮": StablecoinInfo(
+                address="0xd077A400968890Eacc75cdc901F0356c943e4fDb",
+                decimals=6,
+                eip3009=True,
+                eip2612=True,
+            ),
+        },
+    ),
+    "ethereum-sepolia": ChainStablecoins(
+        chain_id=11155111,
+        tokens={
+            "USDC": StablecoinInfo(
+                address="0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+                decimals=6,
+                eip3009=True,
+                eip2612=True,
+            ),
+            "PYUSD": StablecoinInfo(
+                address="0xCaC524BcA292aaade2DF8A05cC58F0a65B1B3bB9",
+                decimals=6,
+                eip3009=True,
+                eip2612=True,
+            ),
+        },
+    ),
 }
 
 
-def chain_info(chain: str) -> Optional[ChainStablecoins]:
-    """Returns the registry entry for a chain, or None if the chain is unknown.
-
-    Supported chain names: "ethereum", "base", "polygon", "arbitrumOne",
-    "optimism", "avalanche", "celo".
-    """
+def chain_info(chain: str) -> ChainStablecoins | None:
+    """The entry for a chain name (a key of ``stablecoins``), or None when unknown."""
     return stablecoins.get(chain)
 
 
-def eip3009_tokens(chain: str) -> list[dict[str, object]]:
-    """Returns all tokens on a chain that support EIP-3009 (transferWithAuthorization)."""
-    chain_data = stablecoins[chain]
-    return [
-        {"symbol": symbol, "address": info.address, "decimals": info.decimals}
-        for symbol, info in chain_data.tokens.items()
-        if info.eip3009
-    ]
+def eip3009_tokens(chain: str) -> dict[str, StablecoinInfo]:
+    """The chain's tokens that support EIP-3009, by symbol. KeyError on an unknown chain."""
+    return {s: t for s, t in stablecoins[chain].tokens.items() if t.eip3009}
 
 
-def eip2612_tokens(chain: str) -> list[dict[str, object]]:
-    """Returns all tokens on a chain that support EIP-2612 (permit)."""
-    chain_data = stablecoins[chain]
-    return [
-        {"symbol": symbol, "address": info.address, "decimals": info.decimals}
-        for symbol, info in chain_data.tokens.items()
-        if info.eip2612
-    ]
+def eip2612_tokens(chain: str) -> dict[str, StablecoinInfo]:
+    """The chain's tokens that support EIP-2612, by symbol. KeyError on an unknown chain."""
+    return {s: t for s, t in stablecoins[chain].tokens.items() if t.eip2612}

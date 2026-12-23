@@ -1,74 +1,101 @@
 from __future__ import annotations
 
-from typing import Optional
+from collections.abc import Mapping
+from types import TracebackType
 
 from .core.http import HttpClient, Logger
-from .resources.auth import AuthResource
 from .resources.accounts import AccountsResource
+from .resources.analytics import AnalyticsResource
+from .resources.auth import AuthResource
 from .resources.chains import ChainsResource
-from .resources.tokens import TokensResource
+from .resources.disputes import DisputesResource
+from .resources.events import EventsResource
+from .resources.health import HealthResource
+from .resources.payment_methods import PaymentMethodsResource
 from .resources.payments import PaymentsResource
+from .resources.payout_destinations import PayoutDestinationsResource
+from .resources.payouts import PayoutsResource
+from .resources.tokens import TokensResource
+from .resources.wallets import WalletsResource
+from .resources.webhooks import WebhooksResource
 
 
 class Rail0Client:
-    """Entry point for the RAIL0 SDK.
+    """Entry point of the SDK.
 
-    ```python
-    client = Rail0Client(base_url="https://api.rail0.xyz")
-    methods = client.accounts.payment_methods(1)
-    resp = client.payments.create_payment({"payment": config, "chainId": 84532, "mode": "authorize"})
-    ```
+        client = Rail0Client("https://api.rail0.xyz")
+        client.auth.login(PRIVATE_KEY, "api.rail0.xyz")
+        client.payments.list(status="authorized")
+
+    It keeps its connections open: ``close()`` it, or use it in a ``with``. One client carries
+    one session, so use a client per signed-in wallet.
     """
-
-    auth: AuthResource
-    """SIWE authentication operations: get_nonce, verify, login."""
-
-    accounts: AccountsResource
-    """Account configuration operations: payment_methods."""
-
-    chains: ChainsResource
-    """Supported blockchain catalog: list."""
-
-    tokens: TokensResource
-    """Supported token catalog: list."""
-
-    payments: PaymentsResource
-    """Payment lifecycle operations: get, create_payment, sign,
-    authorize_prepare/authorize, charge_prepare/charge,
-    capture_prepare/capture, void_prepare/void,
-    release_prepare/release, refund_prepare/refund."""
 
     def __init__(
         self,
         base_url: str,
         *,
-        headers: Optional[dict[str, str]] = None,
+        headers: Mapping[str, str] | None = None,
         timeout: float = 30.0,
-        logger: Optional[Logger] = None,
+        logger: Logger | None = None,
         max_retries: int = 0,
         retry_delay: float = 0.2,
+        retry_on_429: bool = False,
+        retry_after_cap: float = 60.0,
     ) -> None:
         """
         Args:
-            base_url: Base URL of the RAIL0 API, e.g. "https://api.rail0.xyz".
-            headers: Default headers merged into every request.
-            timeout: Timeout in seconds. Default: 30.
-            logger: Optional logger. Pass debug_logger for built-in output.
-            max_retries: Number of additional attempts after the first failure.
-                Only network errors and timeouts are retried — HTTP errors are not. Default: 0.
-            retry_delay: Base delay in seconds between retries.
-                Doubles with each subsequent attempt (exponential backoff). Default: 0.2.
+            base_url: the gateway's URL, e.g. ``"https://api.rail0.xyz"``.
+            headers: sent with every request.
+            timeout: seconds before an attempt fails, the reading of the body included.
+            logger: called once per attempt. ``debug_logger`` prints them.
+            max_retries: extra attempts after a network error or a timeout. READS ONLY: a write
+                may have been carried out even when no answer came back.
+            retry_delay: seconds before the first retry. It doubles each time.
+            retry_on_429: wait and repeat a rate-limited request, whatever its method: the
+                gateway refused it before running anything. Off by default, because the wait
+                blocks the caller: read ``Rail0ApiError.retry_after`` instead.
+            retry_after_cap: the longest ``Retry-After`` to honor, in seconds.
         """
-        http = HttpClient(
-            base_url=base_url,
+        self._http = HttpClient(
+            base_url,
             headers=headers,
             timeout=timeout,
             logger=logger,
             max_retries=max_retries,
             retry_delay=retry_delay,
+            retry_on_429=retry_on_429,
+            retry_after_cap=retry_after_cap,
         )
-        self.auth = AuthResource(http)
-        self.accounts = AccountsResource(http)
-        self.chains = ChainsResource(http)
-        self.tokens = TokensResource(http)
-        self.payments = PaymentsResource(http)
+        self.auth = AuthResource(self._http)
+        self.chains = ChainsResource(self._http)
+        self.tokens = TokensResource(self._http)
+        self.payments = PaymentsResource(self._http)
+        self.disputes = DisputesResource(self._http)
+        self.accounts = AccountsResource(self._http)
+        self.wallets = WalletsResource(self._http)
+        self.payment_methods = PaymentMethodsResource(self._http)
+        self.webhooks = WebhooksResource(self._http)
+        self.events = EventsResource(self._http)
+        self.payout_destinations = PayoutDestinationsResource(self._http)
+        self.payouts = PayoutsResource(self._http)
+        self.analytics = AnalyticsResource(self._http)
+        self.health = HealthResource(self._http)
+
+    def set_auth_token(self, token: str | None) -> None:
+        """Use this token from now on, or none. ``auth.login`` does it for you."""
+        self._http.set_auth_token(token)
+
+    def close(self) -> None:
+        self._http.close()
+
+    def __enter__(self) -> Rail0Client:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()

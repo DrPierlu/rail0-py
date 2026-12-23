@@ -1,126 +1,67 @@
-"""Standard two-step payment flow: authorize → capture
+"""Escrow flow: create, sign, authorize, capture.
 
-The buyer locks funds in escrow using an EIP-3009 signature (authorize).
-The merchant releases them once the order is fulfilled (capture).
-If something goes wrong before capture the merchant can void,
-or anyone can call release after authorization_expiry.
-
-On-chain flow:
-  buyer signs EIP-712  → authorize()   funds move buyer → escrow
-  merchant             → capture()     funds move escrow → merchant (minus fee)
-  merchant             → void()        alternative: funds move escrow → buyer
-  anyone               → release()     fallback after authorization_expiry
+Each party acts from its own session: the buyer creates and signs the payment, the merchant
+authorizes it (funds to escrow) and captures it (escrow to merchant). Instead of a capture, the
+merchant can void it; once the authorization has expired, either party can release it.
 """
 
-from rail0 import Rail0ApiError, Rail0Client
+import time
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+from rail0 import Rail0Client, address_from_private_key, sign_payment, sign_transaction
 
-# ----------------------------------------------------------------
-# Step 1 — Payer creates a payment intent and receives the EIP-712 payload
-# ----------------------------------------------------------------
+BASE_URL = "https://api.rail0.xyz"
+DOMAIN = "api.rail0.xyz"
+AMOUNT = "50.00"
 
-try:
-    create_resp = client.payments.create({
-        "chain_id": 8453,          # Base
-        "mode": "authorize",
-        "amount": "50000000",      # 50 USDC (6 decimals)
-        "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  # USDC on Base
-        "payer": "0xBuyerAddress000000000000000000000000000000",
-        "payee": "0xMerchantAddress0000000000000000000000000000",
-    })
-    payment_id = create_resp["rail0_id"]
-    print(f"Payment ID: {payment_id}")
-    print(f"Config hash: {create_resp['config_hash']}")
-except Rail0ApiError as err:
-    print(f"create failed [{err.error}]: {err}")
-    raise
+# Public Hardhat test keys. Never put a real key in the code.
+BUYER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+MERCHANT_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 
-# The payer signs create_resp["signing_payload"] using eth_signTypedData_v4:
-#
-#   from rail0.signing import sign_authorize, SignPaymentParams, TokenDomain
-#   sig = sign_authorize(SignPaymentParams(
-#       private_key="0x...",
-#       payer=create_resp["payment"]["payer"],
-#       payee=create_resp["payment"]["payee"],
-#       token=create_resp["payment"]["token"],
-#       amount=create_resp["payment"]["amount"],
-#       nonce=create_resp["signing_payload"]["message"]["nonce"],
-#       contract_address=create_resp["rail0_contract"],
-#       token_domain=TokenDomain(
-#           name=create_resp["signing_payload"]["domain"]["name"],
-#           version=create_resp["signing_payload"]["domain"]["version"],
-#           chain_id=create_resp["signing_payload"]["domain"]["chainId"],
-#           verifying_contract=create_resp["signing_payload"]["domain"]["verifyingContract"],
-#       ),
-#   ))
 
-# ----------------------------------------------------------------
-# Step 2 — Payer submits the EIP-712 signature
-# ----------------------------------------------------------------
+def settle(client: Rail0Client, payment_id: str) -> None:
+    """Wait until no transaction of the payment is on its way."""
+    while client.payments.get(payment_id).get("in_flight"):
+        time.sleep(3)
 
-try:
-    sig_resp = client.payments.sign(payment_id, {
-        "signature": "0x111...222",  # 65-byte hex signature from the payer's wallet
-    })
-    print(f"Signature status: {sig_resp['status']}")
-except Rail0ApiError as err:
-    print(f"sign failed [{err.error}]: {err}")
-    raise
 
-# ----------------------------------------------------------------
-# Step 3 — Payee gets the unsigned authorize transaction, signs and submits
-# ----------------------------------------------------------------
+with Rail0Client(BASE_URL) as buyer, Rail0Client(BASE_URL) as merchant:
+    buyer.auth.login(BUYER_KEY, DOMAIN)
+    merchant.auth.login(MERCHANT_KEY, DOMAIN)
 
-try:
-    prep_authorize = client.payments.authorize_prepare(payment_id)
-    print(f"Unsigned authorize tx: {prep_authorize['unsigned_transaction'][:20]}...")
+    # 1. The buyer creates the payment and signs its authorization.
+    created = buyer.payments.create(
+        {
+            "chain_id": 5042002,  # Arc Testnet
+            "mode": "authorize",
+            "amount": AMOUNT,
+            "token": "0x3600000000000000000000000000000000000000",  # USDC
+            "payer": address_from_private_key(BUYER_KEY),
+            "payee": address_from_private_key(MERCHANT_KEY),
+        }
+    )
+    payment_id = created["rail0_id"]
+    signature = sign_payment(BUYER_KEY, created, amount=AMOUNT)
+    buyer.payments.sign(payment_id, {"signature": signature.to_hex()})
 
-    # Payee signs prep_authorize["unsigned_transaction"] offline, then submits:
-    #   signed_auth_tx = payee_wallet.sign_transaction(prep_authorize["unsigned_transaction"])
-    signed_auth_tx = "0x02f8..."  # placeholder
+    # 2. The merchant authorizes. The payment is what the transaction is checked against.
+    payment = merchant.payments.get(payment_id)
+    prepared = merchant.payments.authorize_prepare(payment_id)
+    raw = sign_transaction(
+        prepared["unsigned_transaction"], MERCHANT_KEY, payment=payment, operation="authorize"
+    )
+    merchant.payments.authorize(payment_id, {"signed_transaction": raw})
+    settle(merchant, payment_id)
 
-    auth_resp = client.payments.authorize(payment_id, {
-        "signed_transaction": signed_auth_tx,
-    })
-    print(f"Authorized: {auth_resp['rail0_id']} — status: {auth_resp['status']}")
-except Rail0ApiError as err:
-    print(f"authorize failed [{err.error}]: {err}")
-    raise
+    # 3. The merchant captures, once the goods are on their way.
+    prepared = merchant.payments.capture_prepare(payment_id, AMOUNT)
+    raw = sign_transaction(
+        prepared["unsigned_transaction"],
+        MERCHANT_KEY,
+        payment=payment,
+        operation="capture",
+        amount=AMOUNT,
+    )
+    merchant.payments.capture(payment_id, {"signed_transaction": raw})
+    settle(merchant, payment_id)
 
-# ----------------------------------------------------------------
-# Step 4a — Payee prepares and submits a capture transaction
-# ----------------------------------------------------------------
-
-try:
-    prep_capture = client.payments.capture_prepare(payment_id, {"amount": "50000000"})
-
-    # Payee signs prep_capture["unsigned_transaction"] offline, then submits:
-    #   signed_tx = payee_wallet.sign_transaction(prep_capture["unsigned_transaction"])
-    signed_tx = "0x02f8..."  # placeholder
-
-    capture_resp = client.payments.capture(payment_id, {
-        "signed_transaction": signed_tx,
-    })
-    print(f"Captured: {capture_resp['rail0_id']} — status: {capture_resp['status']}")
-except Rail0ApiError as err:
-    print(f"capture failed [{err.error}]: {err}")
-    raise
-
-# ----------------------------------------------------------------
-# Step 4b — Alternatively: payee voids (order cancelled)
-# Uncomment to use instead of capture.
-# ----------------------------------------------------------------
-
-# prep_void = client.payments.void_prepare(payment_id)
-# signed_void = payee_wallet.sign_transaction(prep_void["unsigned_transaction"])
-# client.payments.void(payment_id, {"signed_transaction": signed_void})
-
-# ----------------------------------------------------------------
-# Step 4c — Release (fallback: merchant never captured)
-# Only callable after authorization_expiry. Anyone can call this.
-# ----------------------------------------------------------------
-
-# prep_release = client.payments.release_prepare(payment_id)
-# signed_release = payer_wallet.sign_transaction(prep_release["unsigned_transaction"])
-# client.payments.release(payment_id, {"signed_transaction": signed_release})
+    print(merchant.payments.get(payment_id)["status"])

@@ -1,82 +1,36 @@
-"""One-shot payment: charge (authorize + capture in a single transaction)
+"""One-step payment: the buyer signs, the merchant charges. No escrow."""
 
-Funds go directly to the payee with no hold period.
-Use this when the merchant can fulfil the order immediately.
+from rail0 import Rail0Client, address_from_private_key, sign_payment, sign_transaction
 
-On-chain flow:
-  buyer signs EIP-712 → charge()   funds move buyer → merchant (minus fee)
-"""
+BASE_URL = "https://api.rail0.xyz"
+DOMAIN = "api.rail0.xyz"
 
-from rail0 import Rail0ApiError, Rail0Client
+# Public Hardhat test keys. Never put a real key in the code.
+BUYER_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+MERCHANT_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+with Rail0Client(BASE_URL) as buyer, Rail0Client(BASE_URL) as merchant:
+    buyer.auth.login(BUYER_KEY, DOMAIN)
+    merchant.auth.login(MERCHANT_KEY, DOMAIN)
 
-# ----------------------------------------------------------------
-# Step 1 — Payer creates a payment intent (mode = "charge")
-# ----------------------------------------------------------------
+    created = buyer.payments.create(
+        {
+            "chain_id": 5042002,  # Arc Testnet
+            "mode": "charge",
+            "amount": "25.00",
+            "token": "0x3600000000000000000000000000000000000000",  # USDC
+            "payer": address_from_private_key(BUYER_KEY),
+            "payee": address_from_private_key(MERCHANT_KEY),
+        },
+        idempotency_key="cart-1042",  # repeating the call returns the same payment
+    )
+    payment_id = created["rail0_id"]
+    signature = sign_payment(BUYER_KEY, created, amount="25.00")
+    buyer.payments.sign(payment_id, {"signature": signature.to_hex()})
 
-try:
-    create_resp = client.payments.create({
-        "chain_id": 8453,          # Base
-        "mode": "charge",
-        "amount": "25000000",      # 25 USDC (6 decimals)
-        "token": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",  # USDC on Base
-        "payer": "0xBuyerAddress000000000000000000000000000000",
-        "payee": "0xMerchantAddress0000000000000000000000000000",
-    })
-    payment_id = create_resp["rail0_id"]
-    print(f"Payment ID: {payment_id}")
-except Rail0ApiError as err:
-    print(f"create failed [{err.error}]: {err}")
-    raise
-
-# The payer signs create_resp["signing_payload"] using eth_signTypedData_v4:
-#
-#   from rail0.signing import sign_charge, SignPaymentParams, TokenDomain
-#   sig = sign_charge(SignPaymentParams(
-#       private_key="0x...",
-#       payer=create_resp["payment"]["payer"],
-#       payee=create_resp["payment"]["payee"],
-#       token=create_resp["payment"]["token"],
-#       amount=create_resp["payment"]["amount"],
-#       nonce=create_resp["signing_payload"]["message"]["nonce"],
-#       contract_address=create_resp["rail0_contract"],
-#       token_domain=TokenDomain(
-#           name=create_resp["signing_payload"]["domain"]["name"],
-#           version=create_resp["signing_payload"]["domain"]["version"],
-#           chain_id=create_resp["signing_payload"]["domain"]["chainId"],
-#           verifying_contract=create_resp["signing_payload"]["domain"]["verifyingContract"],
-#       ),
-#   ))
-
-# ----------------------------------------------------------------
-# Step 2 — Payer submits the EIP-712 signature
-# ----------------------------------------------------------------
-
-try:
-    client.payments.sign(payment_id, {
-        "signature": "0x111...222",  # 65-byte hex signature from the payer's wallet
-    })
-except Rail0ApiError as err:
-    print(f"sign failed [{err.error}]: {err}")
-    raise
-
-# ----------------------------------------------------------------
-# Step 3 — Payee gets the unsigned charge transaction, signs and submits
-# ----------------------------------------------------------------
-
-try:
-    prep_charge = client.payments.charge_prepare(payment_id)
-    print(f"Unsigned charge tx: {prep_charge['unsigned_transaction'][:20]}...")
-
-    # Payee signs prep_charge["unsigned_transaction"] offline, then submits:
-    #   signed_tx = payee_wallet.sign_transaction(prep_charge["unsigned_transaction"])
-    signed_tx = "0x02f8..."  # placeholder
-
-    tx = client.payments.charge(payment_id, {
-        "signed_transaction": signed_tx,
-    })
-    print(f"Charged: {tx['rail0_id']} — status: {tx['status']}")
-except Rail0ApiError as err:
-    print(f"charge failed [{err.error}]: {err}")
-    raise
+    payment = merchant.payments.get(payment_id)
+    prepared = merchant.payments.charge_prepare(payment_id)
+    raw = sign_transaction(
+        prepared["unsigned_transaction"], MERCHANT_KEY, payment=payment, operation="charge"
+    )
+    print(merchant.payments.charge(payment_id, {"signed_transaction": raw})["status"])

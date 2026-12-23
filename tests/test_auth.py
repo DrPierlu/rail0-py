@@ -1,117 +1,81 @@
-"""Tests for AuthResource and crypto helpers."""
+from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 import respx
-import httpx
 
-from rail0 import Rail0Client
-from rail0.resources.auth import personal_sign, private_key_to_address
+from rail0 import (
+    LOGIN_STATEMENT,
+    REVOKE_ALL_STATEMENT,
+    WALLET_LINK_STATEMENT,
+    Rail0ApiError,
+    Rail0Client,
+    build_siwe_message,
+    personal_sign,
+)
 
-BASE_URL = "https://api.rail0.xyz"
-
-HARDHAT_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-HARDHAT_ADDRESS = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-
-NONCE_RESPONSE = {
-    "nonce": "test-nonce",
-    "expires_at": "2099-01-01T00:00:00Z",
-}
-
-AUTH_RESPONSE = {
-    "token": "jwt",
-    "address": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-    "account_id": "550e8400-e29b-41d4-a716-446655440000",
-    "expires_at": "2099-01-01T00:00:00Z",
-}
+from .conftest import BASE
 
 
-# ================================================================
-#  auth.get_nonce
-# ================================================================
+def test_message_matches_the_typescript_sdk(vectors: Any) -> None:
+    def build(statement: str = "") -> str:
+        return build_siwe_message(
+            domain="api.rail0.xyz",
+            address=vectors["address"],
+            uri="http://api.rail0.xyz",
+            chain_id=1,
+            nonce="abc12345",
+            statement=statement,
+            issued_at="2026-01-01T00:00:00Z",
+        )
 
-
-@respx.mock
-def test_get_nonce():
-    respx.post(f"{BASE_URL}/nonces").mock(
-        return_value=httpx.Response(200, json=NONCE_RESPONSE)
-    )
-    client = Rail0Client(base_url=BASE_URL)
-    result = client.auth.get_nonce()
-    assert result["nonce"] == "test-nonce"
-    assert result["expires_at"] == "2099-01-01T00:00:00Z"
-
-
-# ================================================================
-#  auth.verify
-# ================================================================
+    assert build() == vectors["siwe"]["plain"]
+    assert build(LOGIN_STATEMENT) == vectors["siwe"]["login"]
 
 
 @respx.mock
-def test_verify():
-    route = respx.post(f"{BASE_URL}/auth").mock(
-        return_value=httpx.Response(200, json=AUTH_RESPONSE)
-    )
-    client = Rail0Client(base_url=BASE_URL)
-    result = client.auth.verify(message="some message", signature="0x" + "ab" * 65)
+def test_login_installs_the_token(client: Rail0Client, vectors: Any) -> None:
+    respx.post(f"{BASE}/auth/nonces").respond(json={"nonce": "abc12345"})
+    auth = respx.post(f"{BASE}/auth").respond(json={"token": "jwt", "account_id": None})
+    health = respx.get(f"{BASE}/health").respond(json={})
 
-    assert result["token"] == "jwt"
-    assert result["address"] == HARDHAT_ADDRESS
-    assert result["account_id"] == "550e8400-e29b-41d4-a716-446655440000"
-    assert result["expires_at"] == "2099-01-01T00:00:00Z"
+    session = client.auth.login(vectors["private_key"], "localhost:3000", 84532)
+    assert session["account_id"] is None
 
-    # Verify the POST body contained message and signature
-    sent_body = json.loads(route.calls[0].request.content)
-    assert "message" in sent_body
-    assert "signature" in sent_body
+    sent = json.loads(auth.calls.last.request.content)
+    lines = sent["message"].split("\n")
+    # The host alone in the domain, the port only in the URI.
+    assert lines[0] == "localhost wants you to sign in with your Ethereum account:"
+    assert lines[1] == vectors["address"]
+    assert lines[3] == LOGIN_STATEMENT
+    assert "URI: http://localhost:3000" in lines
+    assert "Chain ID: 84532" in lines
+    assert sent["signature"] == personal_sign(vectors["private_key"], sent["message"])
 
-
-# ================================================================
-#  auth.login (full flow)
-# ================================================================
+    client.health.get()
+    assert health.calls.last.request.headers["authorization"] == "Bearer jwt"
 
 
 @respx.mock
-def test_login_full_flow():
-    respx.post(f"{BASE_URL}/nonces").mock(
-        return_value=httpx.Response(200, json=NONCE_RESPONSE)
+def test_a_failed_verify_keeps_the_current_token(client: Rail0Client) -> None:
+    client.set_auth_token("old")
+    route = respx.post(f"{BASE}/auth").respond(401, json={"code": "invalid_nonce"})
+    for _ in range(2):
+        with pytest.raises(Rail0ApiError):
+            client.auth.verify("m", "s")
+    assert route.calls.last.request.headers["authorization"] == "Bearer old"
+
+
+@respx.mock
+def test_other_proofs_have_their_own_statement(client: Rail0Client, vectors: Any) -> None:
+    respx.post(f"{BASE}/auth/nonces").respond(json={"nonce": "abc12345"})
+    proof = client.auth.prove_address(vectors["private_key"], "api.rail0.xyz")
+    assert WALLET_LINK_STATEMENT in proof["message"]
+
+    route = respx.post(f"{BASE}/auth/revoke_all").respond(
+        json={"revoked_all": True, "cutoff_at": "x"}
     )
-    auth_route = respx.post(f"{BASE_URL}/auth").mock(
-        return_value=httpx.Response(200, json=AUTH_RESPONSE)
-    )
-
-    client = Rail0Client(base_url=BASE_URL)
-    result = client.auth.login(private_key_hex=HARDHAT_KEY, domain="api.rail0.xyz")
-
-    assert result["token"] == "jwt"
-
-    sent_body = json.loads(auth_route.calls[0].request.content)
-    assert "message" in sent_body
-    assert "signature" in sent_body
-
-    message = sent_body["message"]
-    assert HARDHAT_ADDRESS in message
-    assert "Nonce: test-nonce" in message
-
-    signature = sent_body["signature"]
-    assert signature.startswith("0x")
-    # 65 bytes = 130 hex chars + "0x" prefix = 132 chars total
-    assert len(signature) == 132
-
-
-# ================================================================
-#  personal_sign — unit tests
-# ================================================================
-
-
-def test_personal_sign_length():
-    sig = personal_sign(HARDHAT_KEY, "hello")
-    assert sig.startswith("0x")
-    # 65 bytes → 130 hex chars after the 0x prefix
-    assert len(sig) == 132
-
-
-def test_private_key_to_address():
-    addr = private_key_to_address(HARDHAT_KEY)
-    assert addr == HARDHAT_ADDRESS
+    assert client.auth.revoke_all(vectors["private_key"], "api.rail0.xyz")["revoked_all"]
+    assert REVOKE_ALL_STATEMENT in json.loads(route.calls.last.request.content)["message"]

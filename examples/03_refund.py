@@ -1,66 +1,35 @@
-"""Refund a previously captured payment.
+"""Refund, all or in part, in two phases: sign an authorization, then the transaction.
 
-After capture, the merchant holds the funds in their wallet.
-The merchant can refund them before refund_expiry.
-
-On-chain flow:
-  merchant → refund()   funds move merchant → buyer
+python examples/03_refund.py <payment id> <amount>
 """
 
-from rail0 import Rail0ApiError, Rail0Client
+import sys
 
-client = Rail0Client(base_url="https://api.rail0.xyz")
+from rail0 import Rail0Client, sign_refund, sign_transaction
 
-PAYMENT_ID = "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+# Public Hardhat test key. Never put a real key in the code.
+MERCHANT_KEY = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
 
-# Check current state before refunding
-state = client.payments.get(PAYMENT_ID)
-print(f"Refundable: {state.get('on_chain', {}).get('refundableAmount', 'unknown')}")
+payment_id, amount = sys.argv[1:]
 
-# ----------------------------------------------------------------
-# Phase 1 — Get the EIP-3009 signing payload for the refund
-# ----------------------------------------------------------------
+with Rail0Client("https://api.rail0.xyz") as merchant:
+    merchant.auth.login(MERCHANT_KEY, "api.rail0.xyz")
+    payment = merchant.payments.get(payment_id)
 
-try:
-    phase1 = client.payments.refund_prepare(PAYMENT_ID, amount="50000000")
-    print("Phase 1 — sign this payload off-chain:")
-    print(f"  signing_payload nonce: {phase1.get('signing_payload', {}).get('message', {}).get('nonce', '')}")
-except Rail0ApiError as err:
-    print(f"refund_prepare phase 1 failed [{err.error}]: {err}")
-    raise
+    # 1. The authorization that lets RAIL0 take the refund from the merchant's wallet.
+    phase1 = merchant.payments.refund_prepare(payment_id, {"amount": amount})
+    signature = sign_refund(MERCHANT_KEY, phase1, payment=payment, amount=amount)
 
-# Payee signs the EIP-3009 payload off-chain:
-#
-#   from rail0.signing import sign_transfer_with_authorization, SignTransferParams
-#   sig = sign_transfer_with_authorization(SignTransferParams(
-#       private_key="0x...",
-#       from_=state["payee"],
-#       to=state["rail0_contract"],
-#       value=50_000_000,
-#       nonce=phase1["signing_payload"]["message"]["nonce"],
-#       ...
-#   ))
-
-# ----------------------------------------------------------------
-# Phase 2 — Get the unsigned refund transaction
-# ----------------------------------------------------------------
-
-try:
-    phase2 = client.payments.refund_prepare(
-        PAYMENT_ID,
-        amount="50000000",
-        signature="0x111...222",  # 65-byte hex signature from phase 1
+    # 2. The transaction. The reason and the note are stored by this call.
+    phase2 = merchant.payments.refund_prepare(
+        payment_id,
+        {"amount": amount, "signature": signature.to_hex(), "reason": "returned"},
     )
-    print("Phase 2 — unsigned refund tx ready for signing")
-
-    # Payee signs phase2["unsigned_transaction"] offline, then submits:
-    #   signed_refund = payee_wallet.sign_transaction(phase2["unsigned_transaction"])
-    signed_refund = "0x02f8..."  # placeholder
-
-    refund_resp = client.payments.refund(PAYMENT_ID, {
-        "signed_transaction": signed_refund,
-    })
-    print(f"Refunded: {refund_resp['rail0_id']} — status: {refund_resp['status']}")
-except Rail0ApiError as err:
-    print(f"refund failed [{err.error}]: {err}")
-    raise
+    raw = sign_transaction(
+        phase2["unsigned_transaction"],
+        MERCHANT_KEY,
+        payment=payment,
+        operation="refund",
+        amount=amount,
+    )
+    print(merchant.payments.refund(payment_id, {"signed_transaction": raw})["status"])
